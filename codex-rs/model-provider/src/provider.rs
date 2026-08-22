@@ -32,6 +32,7 @@ use codex_runtime_agent_instance::RuntimeAuthManager;
 use crate::ProviderCapabilities;
 use crate::ResolvedResponsesProvider;
 use crate::amazon_bedrock::AmazonBedrockModelProvider;
+use crate::anthropic::AnthropicModelProvider;
 use crate::auth::ProviderAuthScope;
 use crate::auth::ResolvedProviderAuth;
 use crate::auth::auth_manager_for_provider;
@@ -470,6 +471,9 @@ pub(crate) fn create_model_provider_with_runtime(
     }
     if provider_info.is_gcp() {
         return Arc::new(GcpModelProvider::new(provider_info, auth_manager));
+    }
+    if provider_info.wire_api == codex_model_provider_info::WireApi::Anthropic {
+        return Arc::new(AnthropicModelProvider::new(provider_info, auth_manager));
     }
     Arc::new(ConfiguredModelProvider::new(
         provider_info,
