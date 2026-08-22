@@ -49,6 +49,7 @@ mod agent_message_wake;
 mod agent_websocket;
 mod agents_md;
 mod analytics_runtime_auth;
+mod anthropic;
 mod app_tool_exposure;
 mod apply_patch_cli;
 mod apply_patch_serialization;
@@ -67,6 +68,7 @@ mod bedrock_multi_agent;
 #[path = "bedrock_service_tier_tests.rs"]
 mod bedrock_service_tier;
 mod catalog_permission_messages;
+mod chat_completions;
 mod cli_stream;
 mod client;
 mod client_websockets;
