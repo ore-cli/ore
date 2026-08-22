@@ -63,6 +63,7 @@ mod exec_args_tests;
 #[cfg(test)]
 #[path = "exec_server_args_tests.rs"]
 mod exec_server_args_tests;
+mod fork_auth_import;
 mod fork_meta;
 mod marketplace_cmd;
 mod mcp_cmd;
@@ -1096,6 +1097,9 @@ async fn dispatch_cli(
         anyhow::bail!("Cloud does not support fork");
     }
     reject_unsupported_worktree_for_subcommand(cli.interactive.shared.worktree, &cli.subcommand)?;
+    // After parse() on purpose: --help/--version/parse errors exit inside
+    // parse(), and must never create the home just to drop the import marker.
+    fork_auth_import::import_legacy_auth_once();
     if !matches!(&cli.subcommand, Some(Subcommand::AppServer(_))) {
         cli.interactive.shared.override_usage =
             codex_utils_cli::OverrideUsage::capture(&cli.config_overrides)
