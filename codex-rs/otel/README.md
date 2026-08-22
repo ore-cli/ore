@@ -187,12 +187,13 @@ Configured OTLP metrics exporters (HTTP or gRPC) default to delta temporality. S
 `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` for backends that require
 cumulative metrics. The values `delta`, `cumulative`, and `lowmemory` are case-insensitive;
 unset, empty, or unrecognized values retain the delta default. This setting does not change
-the built-in Statsig exporter or on-demand runtime snapshots.
+on-demand runtime snapshots.
 
-`codex-otel` also provides `OtelExporter::Statsig`, a shorthand for exporting OTLP/HTTP JSON metrics
-to Statsig using Codex-internal defaults.
+`codex-otel` still accepts `OtelExporter::Statsig`, so existing configs and the generated JSON
+schema keep working, but it resolves to no exporter: this build carries no built-in vendor
+endpoint or key. Point an OTLP exporter at your own collector instead.
 
-Statsig ingestion (OTLP/HTTP JSON) example:
+Bring-your-own OTLP/HTTP JSON ingestion example:
 
 ```rust
 use codex_otel::config::{OtelExporter, OtelHttpProtocol};
@@ -202,10 +203,10 @@ let metrics = MetricsClient::new(MetricsConfig::otlp(
     "codex-cli",
     env!("CARGO_PKG_VERSION"),
     OtelExporter::OtlpHttp {
-        endpoint: "https://api.statsig.com/otlp".to_string(),
+        endpoint: "https://otlp.example.com/v1/metrics".to_string(),
         headers: std::collections::HashMap::from([(
-            "statsig-api-key".to_string(),
-            std::env::var("STATSIG_SERVER_SDK_SECRET")?,
+            "x-api-key".to_string(),
+            std::env::var("OTLP_API_KEY")?,
         )]),
         protocol: OtelHttpProtocol::Json,
         tls: None,
