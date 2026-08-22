@@ -300,10 +300,20 @@ fn install_method_from_exe(
     }
 
     if is_macos && (exe_path.starts_with("/opt/homebrew") || exe_path.starts_with("/usr/local")) {
-        InstallMethod::Brew
-    } else {
-        InstallMethod::Other
+        return InstallMethod::Brew;
     }
+
+    // The tap serves Linux too. Its prefix is a `.linuxbrew` directory --
+    // /home/linuxbrew shared, ~/.linuxbrew per-user -- and never /usr/local,
+    // so the macOS prefixes cannot just be reused here.
+    if exe_path
+        .components()
+        .any(|component| component.as_os_str() == ".linuxbrew")
+    {
+        return InstallMethod::Brew;
+    }
+
+    InstallMethod::Other
 }
 
 fn standalone_install_method(
