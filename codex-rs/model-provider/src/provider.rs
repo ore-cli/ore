@@ -40,7 +40,9 @@ use crate::auth::resolve_provider_auth;
 use crate::auth::resolve_provider_auth_for_scope;
 use crate::auth::uses_fedramp_api_key;
 use crate::combined_auth::compose_auth;
+use crate::discovered_models::with_model_discovery;
 use crate::gcp::GcpModelProvider;
+use crate::gemini::GeminiModelProvider;
 use crate::models_endpoint::OpenAiModelsEndpoint;
 use crate::request_setup::resolve_request_auth;
 use crate::workspace_routing::WorkspaceRoutingContext;
@@ -466,20 +468,25 @@ pub(crate) fn create_model_provider_with_runtime(
     auth_manager: Option<Arc<AuthManager>>,
     runtime_auth: Option<(Arc<RuntimeAuthManager>, RuntimeAuthMode)>,
 ) -> SharedModelProvider {
-    if provider_info.is_amazon_bedrock() {
-        return Arc::new(AmazonBedrockModelProvider::new(provider_info, auth_manager));
-    }
-    if provider_info.is_gcp() {
-        return Arc::new(GcpModelProvider::new(provider_info, auth_manager));
-    }
-    if provider_info.wire_api == codex_model_provider_info::WireApi::Anthropic {
-        return Arc::new(AnthropicModelProvider::new(provider_info, auth_manager));
-    }
-    Arc::new(ConfiguredModelProvider::new(
-        provider_info,
-        auth_manager,
-        runtime_auth,
-    ))
+    let provider: SharedModelProvider = if provider_info.is_amazon_bedrock() {
+        Arc::new(AmazonBedrockModelProvider::new(provider_info, auth_manager))
+    } else if provider_info.is_gcp() {
+        Arc::new(GcpModelProvider::new(provider_info, auth_manager))
+    } else if provider_info.wire_api == codex_model_provider_info::WireApi::Anthropic {
+        Arc::new(AnthropicModelProvider::new(provider_info, auth_manager))
+    } else if provider_info.wire_api == codex_model_provider_info::WireApi::Gemini {
+        Arc::new(GeminiModelProvider::new(provider_info, auth_manager))
+    } else {
+        Arc::new(ConfiguredModelProvider::new(
+            provider_info,
+            auth_manager,
+            runtime_auth,
+        ))
+    };
+    // A gateway's own `/models` list, not the shipped catalog, decides which
+    // models its picker offers. Providers that discovery does not apply to come
+    // back unchanged.
+    with_model_discovery(provider)
 }
 
 /// Runtime model provider that orchestrates primary and gateway credentials.
