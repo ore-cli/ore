@@ -1345,7 +1345,7 @@ fn find_model_from_candidates(model: &str, candidates: &[ModelInfo]) -> Option<M
         .or_else(|| find_model_by_namespaced_suffix(model, candidates))
 }
 
-pub(crate) fn construct_model_info_from_candidates(
+pub fn construct_model_info_from_candidates(
     model: &str,
     candidates: &[ModelInfo],
     origin: ModelOrigin,
