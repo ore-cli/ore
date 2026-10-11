@@ -42,11 +42,38 @@ use crate::client_common::ResponseStream;
 
 const CHAT_COMPLETIONS_ENDPOINT: &str = "/chat/completions";
 
+/// The `reasoning_effort` a turn sends.
+///
+/// A level the model publishes goes out as spelled: the list came from the
+/// gateway's `/model/info` or a catalog that states what this deployment
+/// accepts, so clamping one of its own levels would quietly downgrade a
+/// selection the picker showed as honoured. Ultra and Persistent are client
+/// modes rather than levels, so publishing them does not make them a wire
+/// value. Everything else falls back to the stock spellings.
+fn chat_wire_effort<'a>(
+    model_info: &ModelInfo,
+    effort: Option<&'a ReasoningEffortConfig>,
+) -> Option<&'a str> {
+    let effort = effort?;
+    let published = model_info
+        .supported_reasoning_levels
+        .iter()
+        .any(|preset| preset.effort == *effort);
+    let is_mode = matches!(
+        effort,
+        ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Persistent
+    );
+    if published && !is_mode {
+        return Some(effort.as_str());
+    }
+    stock_chat_effort(effort)
+}
+
 /// Effort spellings the Chat Completions `reasoning_effort` parameter accepts.
 /// The remaining `ReasoningEffort` variants are Responses-only, so they clamp
 /// to the nearest accepted level or omit the field.
-fn chat_wire_effort(effort: Option<&ReasoningEffortConfig>) -> Option<&'static str> {
-    match effort? {
+fn stock_chat_effort(effort: &ReasoningEffortConfig) -> Option<&'static str> {
+    match effort {
         ReasoningEffortConfig::None => Some("none"),
         ReasoningEffortConfig::Minimal => Some("minimal"),
         ReasoningEffortConfig::Low => Some("low"),
@@ -189,7 +216,7 @@ impl ModelClientSession {
                     prompt.output_schema.as_ref(),
                     prompt.output_schema_strict,
                     /*max_tokens*/ None,
-                    chat_wire_effort(effort.as_ref()),
+                    chat_wire_effort(model_info, effort.as_ref()),
                     cache_policy,
                 )
                 .await;
@@ -378,8 +405,23 @@ mod tests {
     use http::StatusCode;
     use pretty_assertions::assert_eq;
 
+    fn publishing(slug: &str, levels: Vec<ReasoningEffortConfig>) -> ModelInfo {
+        let mut info = model(slug);
+        info.supported_reasoning_levels = levels
+            .into_iter()
+            .map(
+                |effort| codex_protocol::openai_models::ReasoningEffortPreset {
+                    effort,
+                    description: String::new(),
+                },
+            )
+            .collect();
+        info
+    }
+
     #[test]
     fn responses_only_efforts_clamp_or_omit_on_the_chat_wire() {
+        let unpublished = publishing("kimi-k2", Vec::new());
         for (effort, expected) in [
             (ReasoningEffortConfig::None, Some("none")),
             (ReasoningEffortConfig::Minimal, Some("minimal")),
@@ -389,12 +431,54 @@ mod tests {
             (ReasoningEffortConfig::XHigh, Some("high")),
             (ReasoningEffortConfig::Ultra, Some("high")),
             (ReasoningEffortConfig::Max, Some("high")),
+            (ReasoningEffortConfig::Persistent, None),
             (ReasoningEffortConfig::Custom("bespoke".to_string()), None),
         ] {
-            assert_eq!(chat_wire_effort(Some(&effort)), expected, "{effort:?}");
+            assert_eq!(
+                chat_wire_effort(&unpublished, Some(&effort)),
+                expected,
+                "{effort:?}"
+            );
         }
 
-        assert_eq!(chat_wire_effort(None), None);
+        assert_eq!(chat_wire_effort(&unpublished, None), None);
+    }
+
+    /// A LiteLLM `/model/info` listing `xhigh` for Qwen3.8-27B is what puts
+    /// xhigh in the picker; the request has to carry the same level.
+    #[test]
+    fn a_level_the_model_publishes_reaches_the_wire_as_spelled() {
+        let qwen = publishing(
+            "Qwen3.8-27B",
+            vec![
+                ReasoningEffortConfig::Low,
+                ReasoningEffortConfig::Medium,
+                ReasoningEffortConfig::XHigh,
+                ReasoningEffortConfig::Max,
+                ReasoningEffortConfig::Custom("bespoke".to_string()),
+                ReasoningEffortConfig::Ultra,
+                ReasoningEffortConfig::Persistent,
+            ],
+        );
+        for (effort, expected) in [
+            (ReasoningEffortConfig::XHigh, Some("xhigh")),
+            (ReasoningEffortConfig::Max, Some("max")),
+            (
+                ReasoningEffortConfig::Custom("bespoke".to_string()),
+                Some("bespoke"),
+            ),
+            // A level the model did not publish still clamps.
+            (ReasoningEffortConfig::High, Some("high")),
+            // Modes stay off the wire even when the catalog lists them.
+            (ReasoningEffortConfig::Ultra, Some("high")),
+            (ReasoningEffortConfig::Persistent, None),
+        ] {
+            assert_eq!(
+                chat_wire_effort(&qwen, Some(&effort)),
+                expected,
+                "{effort:?}"
+            );
+        }
     }
 
     fn model(slug: &str) -> ModelInfo {
