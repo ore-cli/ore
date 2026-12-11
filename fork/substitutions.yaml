@@ -108,6 +108,16 @@ engine:
     # text stays out of the notify payload; rewritten, that check passes vacuously.
     - codex-rs/app-server/tests/suite/v2/guardian_v2.rs
     - codex-rs/core/tests/suite/guardian_review.rs
+    # Two more copies of that prompt's text. core's direct-review scenarios
+    # normalise "Reviewed Codex session id: {parent}" through a helper the
+    # environment and direct-MCP scenarios share; guardian-reviewer's prompt
+    # tests assert "The Codex agent has requested the following next action:".
+    - codex-rs/core/tests/suite/scenarios_guardian_direct_review.rs
+    - codex-rs/ext/guardian-reviewer/src/prompt_tests.rs
+    # rust-v0.177.0's status-line reflow test feeds the line a bundled provider
+    # label "Codex" and asserts where it wraps at each width. That label is test
+    # input, not ore's UI; rebranded to three letters it stops wrapping at 12.
+    - codex-rs/tui/src/bottom_pane/status_line_tests.rs
     - codex-rs/tui/prompt_for_init_command.md
     # A five-line README for a crate ore vendors and does not modify. Every
     # "Codex" in it names OpenAI's first-party product, and its issue-tracker
@@ -682,6 +692,21 @@ categories:
       pattern: 'home\.join\("\.codex"\)'
       replace: 'home.join(".${bin}")'
 
+    - name: gov-cloud-test-waits-for-the-session-header
+      note: >
+        gov_cloud_guidance_tests.rs dismisses the GovCloud guidance, then loops
+        until `screen_contains("OpenAI Codex")` -- the session header. ui-openai-codex
+        would turn that into "Ore", which the guidance screen itself contains
+        ("Using Ore with AWS GovCloud"), so the loop stopped before the
+        acknowledgment was saved. Waiting for "Ore (v" matches only the header.
+        Runs before ui-openai-codex, which would otherwise consume the text.
+      files: [codex-rs/tui/tests/suite/gov_cloud_guidance_tests.rs]
+      rust_literals_only: false
+      pattern: 'screen_contains\("OpenAI Codex"\)'
+      replace: 'screen_contains("${product_name} (v")'
+      # since: rust-v0.176.0 -- the test does not exist at older bases.
+      optional: true
+
     - name: ui-openai-codex
       globs: ["codex-rs/**/*.rs", "**/*.md", "*.nix", "codex-rs/**/*.nix"]
       pattern: 'OpenAI Codex'
@@ -871,6 +896,10 @@ categories:
       files:
         - codex-rs/app-server-daemon/src/prepare_install_tests.rs
         - codex-rs/cli/tests/app_server_daemon.rs
+        # Upstream split the fixtures out of app_server_daemon.rs into these
+        # modules after rust-v0.161.0; absent at older bases, where they match nothing.
+        - codex-rs/cli/tests/app_server_daemon/support.rs
+        - codex-rs/cli/tests/app_server_daemon/package.rs
       rust_literals_only: false
       pattern: '(?<=["/])bin/codex(?=")'
       replace: 'bin/${bin}'
@@ -885,6 +914,20 @@ categories:
       rust_literals_only: false
       pattern: '\{ "codex\.exe" \} else \{ "codex" \}'
       replace: '{ "${bin}.exe" } else { "${bin}" }'
+
+    - name: daemon-startup-test-despaced-restart-prompt
+      note: >
+        daemon_startup.rs strips spaces from the PTY screen before matching, so
+        it spells the folder-consent prompt "Restart Codex to continue." as
+        "RestartCodextocontinue.". ui-bare-product-name rebrands the prompt but
+        cannot see a product name with no word boundary around it, so the test
+        waited for text ore never draws.
+      files: [codex-rs/cli/tests/daemon_startup.rs]
+      rust_literals_only: false
+      pattern: '"RestartCodextocontinue\."'
+      replace: '"Restart${product_name}tocontinue."'
+      # since: rust-v0.176.0 -- the literal does not exist at older bases.
+      optional: true
 
     - name: install-sh-test-bin-path-literals
       note: >
