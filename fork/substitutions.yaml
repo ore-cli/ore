@@ -299,6 +299,19 @@ categories:
       pattern: '`codex \{subcommand\}`'
       replace: '`${bin} {subcommand}`'
 
+    - name: cli-command-before-command-placeholder
+      note: >
+        The same shape again under another placeholder name: rust-v0.171.0's
+        "`codex {command}` received conflicting remote server endpoints", raised
+        when a subcommand gets two --remote values. The CLI test asserts the
+        message verbatim, so its copy is rewritten with it.
+      files: [codex-rs/cli/src/main.rs, codex-rs/cli/tests/queue.rs]
+      rust_literals_only: false
+      pattern: '`codex \{command\}`'
+      replace: '`${bin} {command}`'
+      # since: rust-v0.171.0 -- matches nothing at older bases.
+      optional: true
+
     - name: disconnect-reconnect-command-is-ore
       note: >
         The exit summary tells a user how to get back to a task they left running:
@@ -1363,6 +1376,8 @@ audit:
     - codex-rs/deny.toml
     - codex-rs/.config/
     - codex-rs/bwrap/
+    # Risk guidance for upstream's review bot (rust-v0.171.0); read by no user.
+    - codex-rs/tui/TEMPEST_REVIEW
     # Captured upstream model output kept verbatim as a test fixture
     - codex-rs/chatgpt/tests/
     # Names the *installed OpenAI app* in endpoint-security guidance
