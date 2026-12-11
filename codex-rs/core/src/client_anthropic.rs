@@ -28,12 +28,11 @@ use tracing::instrument;
 
 use super::AuthRequestTelemetryContext;
 use super::ModelClientSession;
+use super::OpenedModelResponse;
 use super::PendingUnauthorizedRetry;
 use super::RequestRouteTelemetry;
 use super::handle_unauthorized;
-use super::map_response_stream;
 use crate::client_common::Prompt;
-use crate::client_common::ResponseStream;
 
 const ANTHROPIC_MESSAGES_ENDPOINT: &str = "/messages";
 
@@ -115,7 +114,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         effort: Option<ReasoningEffort>,
         inference_trace: &InferenceTraceContext,
-    ) -> Result<ResponseStream> {
+    ) -> Result<OpenedModelResponse> {
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -190,16 +189,15 @@ impl ModelClientSession {
                 Ok(stream) => {
                     let stream =
                         super::chat::resolve_chat_tool_calls(stream, tools.bindings.clone());
-                    let stream = map_response_stream(
+                    return Ok(OpenedModelResponse {
                         stream,
-                        session_telemetry.clone(),
-                        inference_trace_attempt,
-                        &self.client.state,
+                        telemetry: session_telemetry.clone(),
+                        trace: inference_trace_attempt,
+                        client: Arc::clone(&self.client.state),
                         // These wires carry no Responses client_metadata for contributors to fill.
-                        Vec::new(),
-                        /*last_response_tx*/ None,
-                    );
-                    return Ok(stream);
+                        interceptors: Vec::new(),
+                        continuation: None,
+                    });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if self

@@ -2983,7 +2983,7 @@ impl ModelClientSession {
                     prompt,
                     model_info,
                     session_telemetry,
-                    effort,
+                    sampling.reasoning_effort,
                     inference_trace,
                 ))
                 .await
@@ -2993,7 +2993,7 @@ impl ModelClientSession {
                     prompt,
                     model_info,
                     session_telemetry,
-                    effort,
+                    sampling.reasoning_effort,
                     inference_trace,
                 ))
                 .await
@@ -3003,7 +3003,7 @@ impl ModelClientSession {
                     prompt,
                     model_info,
                     session_telemetry,
-                    effort,
+                    sampling.reasoning_effort,
                     inference_trace,
                 ))
                 .await
