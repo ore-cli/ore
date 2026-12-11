@@ -610,7 +610,13 @@ fn image_part(image_url: &str) -> Value {
         return json!({"text": format!("[image omitted: {image_url} is not inline data]")});
     }
 
-    match load_data_url_for_prompt(image_url, PromptImageMode::ResizeToFit) {
+    match load_data_url_for_prompt(
+        image_url,
+        PromptImageMode::ResizeToFit,
+        // The sanitizing decoder is a core feature flag these encoders cannot see;
+        // the default is what they decoded with before rust-v0.171.0.
+        codex_utils_image::PromptImageDecoder::default(),
+    ) {
         Ok(image) => json!({
             "inlineData": {
                 "mimeType": image.mime,

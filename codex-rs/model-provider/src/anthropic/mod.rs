@@ -251,6 +251,7 @@ fn anthropic_model(
         default_reasoning_level,
         supported_reasoning_levels,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
         shell_type: ConfigShellToolType::UnifiedExec,
         visibility: ModelVisibility::List,
         supported_in_api: true,
