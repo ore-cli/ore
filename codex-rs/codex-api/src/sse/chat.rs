@@ -201,6 +201,7 @@ pub async fn process_chat_sse<S>(
                 token_usage,
                 end_turn,
                 usage_metadata: None,
+                reasoning_removals: None,
             }))
             .await;
     }
