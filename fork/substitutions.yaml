@@ -473,18 +473,23 @@ categories:
         went stale and stopped the sync. A relocation is mechanical and needs no
         review; a WORDING change is what these rules must keep failing on, and
         the pattern still enforces that.
+
+        rust-v0.174.0 reworded every tip (`/feedback` in backticks, logs sent "to
+        OpenAI"). Both wordings match until the base reaches that tag.
       globs: ["codex-rs/tui/**/tooltips.txt"]
       rust_literals_only: false
-      pattern: '(?m)^Use \*\*/feedback\*\* to send logs to the maintainers when something looks off\.$'
+      pattern: '(?m)^(?:Use \*\*/feedback\*\* to send logs to the maintainers when something looks off\.|Use `/feedback` to collect and \(optionally\) send logs to OpenAI when something looks off\.)$'
       replace: ''
 
     - name: tooltip-drops-the-forum-that-is-not-ours
       note: >
         OpenAI's forum, not ore's. Matches either spelling
         because ui-bare-product-name may rewrite Codex to Ore before this runs.
+        rust-v0.174.0 renamed it the OpenAI Developer Community; both wordings
+        match until the base reaches that tag.
       globs: ["codex-rs/tui/**/tooltips.txt"]
       rust_literals_only: false
-      pattern: '(?m)^Visit the \[(?:Codex|Ore) community forum\]\(https://community\.openai\.com/c/codex/37\)\.$'
+      pattern: '(?m)^(?:Visit the \[(?:Codex|Ore) community forum\]\(https://community\.openai\.com/c/codex/37\)\.|Visit the \[OpenAI Developer Community\]\(https://community\.openai\.com/c/codex/37\) to share ideas with other (?:Codex|Ore) users\.)$'
       replace: ''
 
     - name: ui-bare-lowercase-label
