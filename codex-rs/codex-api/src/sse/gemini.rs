@@ -99,9 +99,15 @@ impl Turn {
             Some(Open::Text(text)) => Some(ResponseItem::Message {
                 id: None,
                 role: "assistant".to_string(),
-                content: vec![ContentItem::OutputText { text }],
+                content: vec![ContentItem::OutputText {
+                    text,
+                    annotations: None,
+                    logprobs: None,
+                }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
+                status: None,
             }),
             Some(Open::Thought {
                 text, signature, ..
@@ -141,6 +147,8 @@ impl Turn {
                     content: Vec::new(),
                     phase: None,
                     internal_chat_message_metadata_passthrough: None,
+                    encrypted_content: None,
+                    status: None,
                 })))
                 .await;
         }
@@ -268,6 +276,8 @@ impl Turn {
                     // to be open -- overwriting that thought's own signature --
                     // or dropped entirely when nothing was open.
                     encrypted_function_args: signature.map(|sig| vec![sig.to_string()]),
+                    encrypted_content: None,
+                    status: None,
                 },
             )))
             .await;
