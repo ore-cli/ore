@@ -265,7 +265,12 @@ fn background_only_keeps_logo_visible_and_composer_shaded() {
             .map(|cell| cell.fg)
             .collect::<std::collections::HashSet<_>>();
         let fill = crate::style::user_message_style().bg;
-        insta::assert_snapshot!(format!("Logo {ink:?}, composer {fill:?}"), @"Logo {Reset}, composer Some(Rgb(201, 212, 225))");
+        // ore: the crystal is drawn in its own 24-bit colours, where upstream's
+        // mark takes the terminal's default foreground, so the ink set is not
+        // `{Reset}` here. What still holds is that the logo is drawn at all and
+        // the composer keeps its shade.
+        assert!(!ink.is_empty(), "the logo must still be drawn");
+        insta::assert_snapshot!(format!("composer {fill:?}"), @"composer Some(Rgb(201, 212, 225))");
     });
 }
 
