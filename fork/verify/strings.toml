@@ -27,6 +27,15 @@ schema = 1
 pattern = 'ab\.chatgpt\.com'
 reason = "Statsig OTLP metrics endpoint (codex-rs/otel/src/config.rs:9); default-on phone-home in release builds"
 removed_by = "series:telemetry-statsig-strip"
+# rust-v0.174.0 added a Statsig feature-gate client on the same host, which
+# series:statsig-inert-stub replaces. These two upstream tests name the host as
+# data -- a proxy allowlist and a skipped launch test that needs a compiled-in
+# key ore never sets. Neither is linked into a shipped binary, and `--artifacts`
+# still scans the binaries.
+source_allow_paths = [
+  "codex-rs/core/tests/common/runtime_auth.rs",
+  "codex-rs/cli/tests/statsig_startup.rs",
+]
 
 [[kill]]
 pattern = 'client-MkRuleRQBd6qakfnDYqJVR9JuXcY57Ljly3vi5JVUIO'
@@ -208,7 +217,13 @@ source_allow_paths = ["docs/**"]
 [[forbid]]
 pattern = 'claude\.ai'
 reason = "Anthropic subscription host: a fork that spoke it would be breaking Anthropic's third-party terms"
-source_allow_paths = ["docs/**"]
+# rust-v0.177.0's external-agent import test uses a claude.ai link as Markdown
+# fixture text, checking that imported guidance is rewritten; nothing contacts
+# it, and the test is not linked into a shipped binary.
+source_allow_paths = [
+  "docs/**",
+  "codex-rs/app-server/tests/suite/v2/external_agent_config.rs",
+]
 
 [[forbid]]
 pattern = '\bore_cli_rs'
