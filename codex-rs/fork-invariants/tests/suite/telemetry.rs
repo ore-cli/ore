@@ -6,6 +6,7 @@
 //! `config/src/types.rs` and `otel/src/config.rs`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 
 use codex_analytics::AnalyticsEventsClient;
@@ -197,7 +198,7 @@ fn a_statsig_metrics_exporter_installs_no_otel_provider() {
         trace_exporter: OtelExporter::None,
         metrics_exporter: OtelExporter::Statsig,
         runtime_metrics: false,
-        span_attributes: BTreeMap::new(),
+        span_attributes: HashMap::new(),
         tracestate: BTreeMap::new(),
         http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     };

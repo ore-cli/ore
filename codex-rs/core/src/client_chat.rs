@@ -177,11 +177,7 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(super::ClientRouting::ConfiguredProvider)
                 .await?;
-            let transport = self.client.build_api_transport(
-                &client_setup.api_provider,
-                CHAT_COMPLETIONS_ENDPOINT,
-                client_setup.redirect_policy,
-            )?;
+            let transport = client_setup.build_api_transport(CHAT_COMPLETIONS_ENDPOINT)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -225,13 +221,14 @@ impl ModelClientSession {
             match stream_result {
                 Ok(stream) => {
                     let stream = resolve_chat_tool_calls(stream, chat_tools.bindings.clone());
-                    let (stream, _) = map_response_stream(
+                    let stream = map_response_stream(
                         stream,
                         session_telemetry.clone(),
                         inference_trace_attempt,
                         Arc::clone(&self.client.state.provider),
                         // These wires carry no Responses client_metadata for contributors to fill.
                         Vec::new(),
+                        /*last_response_tx*/ None,
                     );
                     return Ok(stream);
                 }
@@ -317,6 +314,7 @@ pub(super) fn resolve_chat_tool_calls(
     }
 
     let codex_api::ResponseStream {
+        routing_affinity,
         mut rx_event,
         upstream_request_id,
         interrupt,
@@ -336,6 +334,7 @@ pub(super) fn resolve_chat_tool_calls(
         }
     });
     codex_api::ResponseStream {
+        routing_affinity,
         rx_event: rx,
         upstream_request_id,
         interrupt,
