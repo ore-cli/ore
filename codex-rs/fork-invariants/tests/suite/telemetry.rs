@@ -234,11 +234,14 @@ async fn the_analytics_client_never_posts_under_the_resolved_flag() {
 
     assert!(!client.is_enabled());
     // The plugin path is the one that also fired for API-key auth upstream.
-    client.track_plugin_installed(PluginTelemetryMetadata {
-        plugin_id: None,
-        remote_plugin_id: None,
-        capability_summary: None,
-    });
+    client.track_plugin_installed(
+        PluginTelemetryMetadata {
+            plugin_id: None,
+            remote_plugin_id: None,
+            capability_summary: None,
+        }
+        .into(),
+    );
     client.flush().await;
 
     assert!(
