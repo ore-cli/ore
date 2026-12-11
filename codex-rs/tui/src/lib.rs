@@ -181,7 +181,6 @@ mod managed_worktree_tools;
 mod terminal_program_status;
 use app::terminal_resume;
 mod ore_mark;
-mod terminal_program_status;
 pub use insert_history::insert_history_lines;
 mod footer_hint;
 mod key_hint;

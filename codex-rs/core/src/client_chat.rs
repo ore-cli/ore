@@ -222,6 +222,7 @@ impl ModelClientSession {
                     let stream = resolve_chat_tool_calls(stream, chat_tools.bindings.clone());
                     return Ok(OpenedModelResponse {
                         stream,
+                        wait_for_output: false,
                         telemetry: session_telemetry.clone(),
                         trace: inference_trace_attempt,
                         client: Arc::clone(&self.client.state),
