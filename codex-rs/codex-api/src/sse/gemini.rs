@@ -525,6 +525,7 @@ async fn finish(
                 "MAX_TOKENS" => Some(false),
                 _ => None,
             },
+            reasoning_removals: None,
         }))
         .await;
 }
