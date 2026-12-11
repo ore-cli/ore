@@ -1279,6 +1279,12 @@ fn discovery_applies(info: &ModelProviderInfo) -> bool {
     if info.is_amazon_bedrock() {
         return false;
     }
+    // Vertex is a first-party provider like Bedrock: upstream pins its catalog
+    // to the models Vertex serves, and its credential is a command whose output
+    // the probe would spend before the first turn.
+    if info.is_gcp() {
+        return false;
+    }
     // Gemini serves `GET {base_url}/models` too, returning {"models":[{"name":
     // "models/gemini-2.5-pro", ...}]}. Included so a Vertex or gateway deployment
     // that exposes a curated subset is reflected in the picker, which is the whole
