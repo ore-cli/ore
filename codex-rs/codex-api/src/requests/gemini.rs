@@ -553,7 +553,7 @@ impl Dropped {
 
 fn joined_text(content: &[ContentItem]) -> String {
     content.iter().fold(String::new(), |mut acc, item| {
-        if let ContentItem::InputText { text } | ContentItem::OutputText { text } = item {
+        if let ContentItem::InputText { text } | ContentItem::OutputText { text, .. } = item {
             acc.push_str(text);
         }
         acc
@@ -577,7 +577,7 @@ fn input_parts(content: &[ContentItem], dropped: &mut Dropped) -> Vec<Value> {
     let mut parts = Vec::with_capacity(content.len());
     for item in content {
         match item {
-            ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
                 // Gemini rejects a part with an empty `text`.
                 if !text.is_empty() {
                     parts.push(json!({"text": text}));

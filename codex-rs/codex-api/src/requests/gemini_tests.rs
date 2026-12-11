@@ -36,6 +36,8 @@ fn message(role: &str, content: Vec<ContentItem>) -> ResponseItem {
         content,
         phase: None,
         internal_chat_message_metadata_passthrough: None,
+        encrypted_content: None,
+        status: None,
     }
 }
 
@@ -53,6 +55,8 @@ fn assistant_message(text: &str) -> ResponseItem {
         "assistant",
         vec![ContentItem::OutputText {
             text: text.to_string(),
+            annotations: None,
+            logprobs: None,
         }],
     )
 }
@@ -75,6 +79,8 @@ fn function_call(call_id: &str, name: &str, arguments: &str) -> ResponseItem {
         call_id: call_id.to_string(),
         internal_chat_message_metadata_passthrough: None,
         encrypted_function_args: None,
+        encrypted_content: None,
+        status: None,
     }
 }
 
@@ -341,6 +347,7 @@ fn a_local_shell_call_pairs_through_either_id() {
             user: None,
         }),
         internal_chat_message_metadata_passthrough: None,
+        encrypted_content: None,
     };
     let body = body_of(&[user_message("go"), call, function_output("call-1", "a.txt")]);
 
