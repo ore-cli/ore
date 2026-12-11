@@ -164,7 +164,7 @@ async fn stream_turn_with(
 
     let mut stream = client_session
         .stream(
-            &prompt,
+            &std::sync::Arc::new(prompt),
             &model_info,
             &session_telemetry,
             effort,

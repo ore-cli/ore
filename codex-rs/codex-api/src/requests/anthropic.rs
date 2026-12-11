@@ -588,7 +588,13 @@ fn image_block(image_url: &str) -> Value {
         return json!({"type": "image", "source": {"type": "url", "url": image_url}});
     }
 
-    match load_data_url_for_prompt(image_url, PromptImageMode::ResizeToFit) {
+    match load_data_url_for_prompt(
+        image_url,
+        PromptImageMode::ResizeToFit,
+        // The sanitizing decoder is a core feature flag these encoders cannot see;
+        // the default is what they decoded with before rust-v0.171.0.
+        codex_utils_image::PromptImageDecoder::default(),
+    ) {
         Ok(image) => json!({
             "type": "image",
             "source": {

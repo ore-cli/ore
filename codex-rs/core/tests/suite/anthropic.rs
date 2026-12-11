@@ -168,7 +168,7 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
 
     let mut stream = client_session
         .stream(
-            &prompt,
+            &std::sync::Arc::new(prompt),
             &model_info,
             &session_telemetry,
             effort,
