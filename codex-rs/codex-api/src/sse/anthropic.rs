@@ -310,6 +310,7 @@ async fn finish(
                 "max_tokens" | "pause_turn" => Some(false),
                 _ => None,
             }),
+            reasoning_removals: None,
         }))
         .await;
 }
