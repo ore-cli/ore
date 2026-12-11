@@ -16,6 +16,7 @@
 
 # --- fork-owned (added by the delta series; must carry the ore- prefix) ---
 ore-ci.yml
+ore-blob-size.yml
 ore-release.yml
 ore-release-windows.yml
 ore-zsh-release.yml
@@ -34,10 +35,9 @@ ore-tag.yml
 
 # --- upstream, kept ONLY because ore-ci.yml `uses:` them ---
 # Reusable workflows must live in .github/workflows/ to be callable (GitHub does not
-# support subdirectories), so these cannot be relocated and reused. All three are
+# support subdirectories), so these cannot be relocated and reused. Both are
 # `workflow_call`-only, secret-free and free-runner; fork/verify asserts every sync that
 # their `on:` stays workflow_call-only, so an upstream edit cannot make them self-firing
 # without failing verify.
-blob-size-policy.yml
 cargo-deny.yml
 codespell.yml
