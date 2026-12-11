@@ -445,6 +445,9 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
+            // A Responses `reasoning.summary` parameter; this wire's thinking is
+            // requested by ore's own client, which never reads this flag.
+            reasoning_summaries: false,
             // OpenAI-hosted tools with no Messages API counterpart.
             image_generation: false,
             web_search: false,
@@ -523,6 +526,7 @@ mod tests {
         assert_eq!(
             provider().capabilities(),
             ProviderCapabilities {
+                reasoning_summaries: false,
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,
