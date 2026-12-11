@@ -70,6 +70,10 @@ feature-depth = 1
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
 ignore = [
+    # ore: accepted 2026-12-11 for ore's builds only (fork patch
+    # deny-ignore-aws-smithy-json-0661). Remove once a stable upstream tag ships
+    # aws-smithy-json >= 0.62.7, as upstream main already does.
+    { id = "RUSTSEC-2026-0661", reason = "aws-smithy-json 0.61.9 via aws-config in codex-aws-auth (Bedrock credentials); ore is a client, so exposure needs a hostile AWS endpoint response; remove when a stable upstream tag ships aws-smithy-json >= 0.62.7" },
     # Reviewed 2026-07-02. Keep this list in sync with .cargo/audit.toml.
     # Each exception must identify the dependency path and removal condition.
     { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained; pulled in via starlark/starlark_syntax v0.14.2 used by execpolicy/cli/core; no fixed starlark release yet" },
