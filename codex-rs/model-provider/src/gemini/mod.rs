@@ -261,6 +261,7 @@ fn gemini_model(
         availability_nux: None,
         upgrade: None,
         model_messages: Some(ModelMessages {
+            apps: None,
             instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
             content_filter_guidance: None,
             approvals: None,
@@ -295,7 +296,6 @@ fn gemini_model(
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
         use_responses_lite: false,
         node_repl_auto_review_required: false,

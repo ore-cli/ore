@@ -1416,7 +1416,9 @@ mod tests {
                     text: "transcribe this".to_string(),
                 },
                 ContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    audio: codex_protocol::models::AudioReference::Inline {
+                        audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    },
                 },
             ],
         )]);
