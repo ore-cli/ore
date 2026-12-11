@@ -1354,6 +1354,7 @@ audit:
     # Contributor-only tooling that deliberately installs upstream Codex
     - .devcontainer/
     # Build/config comments that never reach a user
+    - codex-cli/scripts/build_npm_package.py
     - MODULE.bazel
     - codex-rs/deny.toml
     - codex-rs/.config/
