@@ -262,6 +262,7 @@ fn gemini_model(
         upgrade: None,
         model_messages: Some(ModelMessages {
             apps: None,
+            plugins: None,
             instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
             content_filter_guidance: None,
             approvals: None,
@@ -287,6 +288,7 @@ fn gemini_model(
         default_verbosity: None,
         apply_patch_tool_type: None,
         web_search_tool_type: WebSearchToolType::Text,
+        web_search_provider: None,
         truncation_policy: TruncationPolicyConfig::bytes(/*limit*/ 10_000),
         supports_image_detail_original: false,
         context_window: Some(context_window),

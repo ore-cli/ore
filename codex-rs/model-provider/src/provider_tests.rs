@@ -903,7 +903,9 @@ async fn configured_provider_models_manager_uses_provider_bearer_token() {
                     models: remote_models.clone(),
                 }),
         )
-        .expect(2)
+        // ore: each enabled run is upstream's catalog refresh plus ore's
+        // gateway discovery, both carrying the token, for two auth variants.
+        .expect(4)
         .mount(&server)
         .await;
 
@@ -948,4 +950,42 @@ async fn configured_provider_models_manager_uses_provider_bearer_token() {
             );
         }
     }
+}
+
+/// The Anthropic arm dispatches on `wire_api` alone: without an Anthropic
+/// provider table in config, nothing constructs an Anthropic provider.
+#[test]
+fn create_model_provider_builds_anthropic_only_for_the_anthropic_wire_api() {
+    let non_anthropic = [
+        ModelProviderInfo::default(),
+        ModelProviderInfo {
+            wire_api: WireApi::Chat,
+            ..ModelProviderInfo::default()
+        },
+        ModelProviderInfo {
+            name: "anthropic".to_string(),
+            base_url: Some("https://api.anthropic.com/v1".to_string()),
+            ..ModelProviderInfo::default()
+        },
+    ];
+    for provider_info in non_anthropic {
+        let provider = create_model_provider(provider_info, /*auth_manager*/ None);
+        assert!(
+            !provider
+                .approval_review_preferred_model()
+                .starts_with("claude-"),
+            "a non-anthropic wire_api must not construct the Anthropic provider"
+        );
+    }
+
+    let provider = create_model_provider(
+        crate::create_anthropic_provider(/*base_url*/ None),
+        /*auth_manager*/ None,
+    );
+    assert!(
+        provider
+            .approval_review_preferred_model()
+            .starts_with("claude-"),
+        "wire_api = \"anthropic\" must construct the Anthropic provider"
+    );
 }

@@ -20,6 +20,7 @@ use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol_test_support::uuid_v7_item_id_generator_for_test;
 use core_test_support::TestCodexResponsesRequestKind;
 use core_test_support::load_default_config_for_test;
 use core_test_support::responses_metadata;
@@ -112,12 +113,15 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
     // The ambient ChatGPT-style credential is deliberately present: the
     // assertions below prove it never reaches the third-party provider.
     let client = ModelClient::new(
-        Some(AuthManager::from_auth_for_testing(CodexAuth::from_api_key(
-            "openai-api-key-that-must-not-leak",
-        ))),
+        codex_model_provider::create_model_provider(
+            provider,
+            Some(AuthManager::from_auth_for_testing(CodexAuth::from_api_key(
+                "openai-api-key-that-must-not-leak",
+            ))),
+        ),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        provider,
+        uuid_v7_item_id_generator_for_test(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
