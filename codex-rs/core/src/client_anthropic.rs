@@ -191,6 +191,7 @@ impl ModelClientSession {
                         super::chat::resolve_chat_tool_calls(stream, tools.bindings.clone());
                     return Ok(OpenedModelResponse {
                         stream,
+                        wait_for_output: false,
                         telemetry: session_telemetry.clone(),
                         trace: inference_trace_attempt,
                         client: Arc::clone(&self.client.state),
