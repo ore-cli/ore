@@ -1300,6 +1300,10 @@ allowlist:
     - Codex extension
     - Codex desktop
     - Codex App
+    # A component of OpenAI's design system, named in a comment of the inline
+    # visualization stylesheet (rust-v0.167.0) the TUI viewer embeds; it names
+    # the component the CSS copies, not this CLI.
+    - Codex Button
     - X-OpenAI-Internal-Codex-Residency
     - client_name
 
