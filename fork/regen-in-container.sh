@@ -81,8 +81,18 @@ podman exec "$NAME" bash -c "rm -rf /w/src && mkdir -p /w/src && chown t /w/src"
 COPYFILE_DISABLE=1 tar --no-xattrs -C "$WORKTREE" --exclude 'codex-rs/target' -cf - codex-rs .github/scripts fork \
   | podman exec -i -u t "$NAME" tar -C /w/src -xf -
 
+# Debug info as ore-ci builds it, and no incremental cache: this is a one-shot
+# build. With both at their defaults /w/target passed 70 GB (33 GB of it
+# incremental) and filled the podman VM's disk. Jobs are capped by memory, one
+# per 8 GB: the codex-cli test binaries each link most of the workspace, and
+# ten concurrent links got ld OOM-killed in a 40 GB VM with no swap. ore-ci's
+# 4-CPU, 16 GB runners never reach that concurrency. Snapshots depend on none
+# of this.
 ENV="export PATH=/opt/cargo/bin:\$PATH RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
   export CARGO_TARGET_DIR=/w/target RUST_MIN_STACK=8388608
+  export CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only
+  export CARGO_INCREMENTAL=0
+  export CARGO_BUILD_JOBS=\$(awk '/MemTotal/ { j = int(\$2 / 8388608); print (j < 1 ? 1 : j) }' /proc/meminfo)
   export RUSTY_V8_ARCHIVE=/w/v8-$version/lib.a.gz RUSTY_V8_SRC_BINDING_PATH=/w/v8-$version/binding.rs"
 
 # Tests find sibling binaries (the CLI, the code-mode host, the MCP test
