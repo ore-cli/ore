@@ -1348,6 +1348,9 @@ audit:
     - codex-rs/exec-server/testing/
     # Sample skill that documents OpenAI's own docs surface
     - codex-rs/skills/src/assets/samples/
+    # ...and the test of that sample's download scripts, whose fixture stands in
+    # for the Codex manual they fetch from OpenAI
+    - codex-rs/skills/tests/openai_docs_downloads.test.mjs
     # Plugin/OAuth fixtures whose strings are third-party wire values
     - codex-rs/core-plugins/src/agent_plugin_manifest_tests.rs
     - codex-rs/rmcp-client/src/
