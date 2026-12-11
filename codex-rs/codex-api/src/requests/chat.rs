@@ -486,9 +486,7 @@ fn tool_result_content(output: &FunctionCallOutputPayload) -> Value {
                 (!text.is_empty()).then(|| json!({"type":"text","text": text}))
             }
             FunctionCallOutputContentItem::InputImage { image, .. } => Some(chat_image_item(image)),
-            FunctionCallOutputContentItem::InputAudio { audio_url, .. } => {
-                Some(json!({"type":"input_audio","input_audio": {"data": audio_url}}))
-            }
+            FunctionCallOutputContentItem::InputAudio { audio } => Some(chat_audio_item(audio)),
             // Responses-only; the Chat API has no equivalent.
             FunctionCallOutputContentItem::EncryptedContent { .. } => None,
         })
