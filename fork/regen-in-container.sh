@@ -39,10 +39,22 @@ if ! podman info >/dev/null 2>&1; then
   podman info >/dev/null 2>&1 || { echo "regen-in-container: podman is not reachable" >&2; exit 2; }
 fi
 
+# --init, because tests orphan processes -- code-mode hosts, MCP test servers,
+# daemons -- and an orphan's parent becomes PID 1. With `sleep` as PID 1 nothing
+# reaps them: a CI runner is discarded before it matters, but this container is
+# reused, and three runs' zombies filled its 2048-pid cgroup until the next run's
+# tests failed to spawn by the thousand ("Resource temporarily unavailable"),
+# regenerating snapshots for none of them. A container made before this has no
+# init and keeps its toolchain and warm target in its own layer, so rather than
+# recreating it, restart it: that empties its PID namespace and keeps the disk.
 if ! podman container exists "$NAME"; then
-  podman run -d --name "$NAME" --privileged "$IMAGE" sleep infinity >/dev/null
+  podman run -d --init --name "$NAME" --privileged "$IMAGE" sleep infinity >/dev/null
 fi
-podman start "$NAME" >/dev/null
+if [[ "$(podman inspect "$NAME" --format '{{.HostConfig.Init}}')" == true ]]; then
+  podman start "$NAME" >/dev/null
+else
+  podman restart -t 0 "$NAME" >/dev/null
+fi
 # Setup is keyed on a marker, not on the container existing, so an
 # interrupted first run is completed rather than mistaken for a ready one.
 if ! podman exec "$NAME" test -f /opt/.ore-regen-ready; then
