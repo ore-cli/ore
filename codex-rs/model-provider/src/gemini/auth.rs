@@ -1,3 +1,4 @@
+use codex_api::AuthError;
 use codex_api::AuthProvider;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::CodexErr;
@@ -31,8 +32,8 @@ impl GeminiApiKeyAuthProvider {
     ///
     /// Trimming matters because a credential from a `.env` file, a Docker
     /// --env-file or a Kubernetes secret mount keeps its trailing newline.
-    /// Validating matters more: `add_auth_headers` returns `()` and the default
-    /// `resolve_auth_headers` wraps it in `Ok`, so a key this type accepts but
+    /// Validating matters more: until rust-v0.164.0 `add_auth_headers` returned `()`
+    /// and the default `resolve_auth_headers` wrapped it in `Ok`, so a key this type accepts but
     /// `HeaderValue` rejects -- an interior newline from a two-line secret file,
     /// a control character from a mangled paste -- would produce an EMPTY header
     /// map and an unauthenticated request that no caller could detect. Gemini
@@ -63,20 +64,18 @@ impl GeminiApiKeyAuthProvider {
 }
 
 impl AuthProvider for GeminiApiKeyAuthProvider {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) {
-        // Infallible by construction: `try_new` has already proved this string is
-        // a legal header value, so there is no failure branch here to swallow.
-        // Logging-and-returning here would still send the request with no
+    fn add_auth_headers(&self, headers: &mut HeaderMap) -> std::result::Result<(), AuthError> {
+        // `try_new` has already proved this string is a legal header value, so the
+        // error is unreachable in practice. It is an error rather than an assertion
+        // so that a regression fails the request instead of sending it with no
         // credential -- the defect this design exists to prevent.
-        match HeaderValue::from_str(&self.api_key) {
-            Ok(mut header) => {
-                // Keeps the key out of any `{:?}` of this map -- the same call the
-                // responses-api proxy makes on its own auth header.
-                header.set_sensitive(true);
-                let _ = headers.insert(GEMINI_API_KEY_HEADER, header);
-            }
-            Err(_) => debug_assert!(false, "try_new validated this key"),
-        }
+        let mut header = HeaderValue::from_str(&self.api_key)
+            .map_err(|_| AuthError::Build("API key is not a valid header value".to_string()))?;
+        // Keeps the key out of any `{:?}` of this map -- the same call the
+        // responses-api proxy makes on its own auth header.
+        header.set_sensitive(true);
+        let _ = headers.insert(GEMINI_API_KEY_HEADER, header);
+        Ok(())
     }
 }
 
@@ -205,7 +204,7 @@ mod tests {
         )
         .expect("a trimmed key is valid");
         let mut headers = HeaderMap::new();
-        auth.add_auth_headers(&mut headers);
+        auth.add_auth_headers(&mut headers).expect("auth headers");
         assert_eq!(
             headers
                 .get(GEMINI_API_KEY_HEADER)
@@ -226,6 +225,7 @@ mod tests {
 
         assert_eq!(
             auth.to_auth_headers()
+                .expect("auth headers")
                 .get(GEMINI_API_KEY_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("AIzaSyTest")
@@ -241,7 +241,7 @@ mod tests {
         )
         .expect("valid");
         let mut headers = HeaderMap::new();
-        auth.add_auth_headers(&mut headers);
+        auth.add_auth_headers(&mut headers).expect("auth headers");
 
         let value = headers.get(GEMINI_API_KEY_HEADER).expect("header present");
         assert!(
@@ -276,7 +276,7 @@ mod tests {
         )
         .expect("valid");
 
-        let headers = auth.to_auth_headers();
+        let headers = auth.to_auth_headers().expect("auth headers");
 
         assert_eq!(
             headers
@@ -304,7 +304,7 @@ mod tests {
         .expect("valid");
 
         assert_eq!(
-            codex_api::auth_header_telemetry(&auth),
+            codex_api::auth_header_telemetry(&auth).expect("telemetry"),
             codex_api::AuthHeaderTelemetry {
                 attached: false,
                 name: None,
@@ -323,6 +323,7 @@ mod tests {
 
         assert_eq!(
             auth.to_auth_headers()
+                .expect("auth headers")
                 .get(GEMINI_API_KEY_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("AIzaSyEnv")
@@ -376,6 +377,7 @@ mod tests {
 
         assert_eq!(
             auth.to_auth_headers()
+                .expect("auth headers")
                 .get(GEMINI_API_KEY_HEADER)
                 .and_then(|value| value.to_str().ok()),
             Some("AIzaSyConfigured"),
