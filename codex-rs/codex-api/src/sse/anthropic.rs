@@ -72,6 +72,8 @@ fn announce_block(state: &BlockState) -> Option<ResponseItem> {
             content: Vec::new(),
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }),
         BlockState::Thinking { .. } => Some(ResponseItem::Reasoning {
             id: None,
@@ -429,9 +431,15 @@ fn close_block(state: BlockState) -> Option<ResponseItem> {
         BlockState::Text(text) => Some(ResponseItem::Message {
             id: None,
             role: "assistant".to_string(),
-            content: vec![ContentItem::OutputText { text }],
+            content: vec![ContentItem::OutputText {
+                text,
+                annotations: None,
+                logprobs: None,
+            }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }),
         BlockState::Thinking { text, signature } => Some(ResponseItem::Reasoning {
             id: None,
@@ -458,6 +466,8 @@ fn close_block(state: BlockState) -> Option<ResponseItem> {
             call_id: id,
             internal_chat_message_metadata_passthrough: None,
             encrypted_function_args: None,
+            encrypted_content: None,
+            status: None,
         }),
     }
 }
@@ -646,7 +656,7 @@ mod tests {
             ] if first == "Hi "
                 && second == "there"
                 && role == "assistant"
-                && content == &[ContentItem::OutputText { text: "Hi there".to_string() }]
+                && content == &[ContentItem::OutputText { text: "Hi there".to_string(), annotations: None, logprobs: None }]
                 && response_id == "msg_1"
                 && usage.output_tokens == 7
                 && usage.input_tokens == 16
@@ -826,7 +836,7 @@ mod tests {
                 ResponseEvent::OutputTextDelta(_),
                 ResponseEvent::OutputItemDone(ResponseItem::Message { content, .. }),
                 ResponseEvent::Completed { end_turn: Some(false), .. },
-            ] if content == &[ContentItem::OutputText { text: "half a sentence".to_string() }]
+            ] if content == &[ContentItem::OutputText { text: "half a sentence".to_string(), annotations: None, logprobs: None }]
         );
     }
 
@@ -1069,7 +1079,7 @@ mod tests {
                 ResponseEvent::OutputItemDone(ResponseItem::Message { content, .. })
                     if content.iter().any(|c| matches!(
                         c,
-                        ContentItem::OutputText { text } if text == "orphaned"
+                        ContentItem::OutputText { text, .. } if text == "orphaned"
                     ))
             )),
             "{events:?}"
