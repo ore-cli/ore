@@ -167,7 +167,7 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(super::ClientRouting::ConfiguredProvider)
                 .await?;
-            let transport = client_setup.build_api_transport(GEMINI_STREAM_ROUTE)?;
+            let transport = client_setup.http_transport(GEMINI_STREAM_ROUTE)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -216,7 +216,7 @@ impl ModelClientSession {
                         stream,
                         session_telemetry.clone(),
                         inference_trace_attempt,
-                        Arc::clone(&self.client.state.provider),
+                        &self.client.state,
                         // These wires carry no Responses client_metadata for contributors to fill.
                         Vec::new(),
                         /*last_response_tx*/ None,
