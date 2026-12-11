@@ -173,3 +173,8 @@ package(codex-v8-poc) & test(=tests::sandbox_feature_matches_linked_v8)
 # pass. ore-upstream-probe reports it passing only because that runner has no
 # usable bwrap and the test returns early with "skipping sandbox test".
 package(codex-exec-server) & test(=shell_snapshot::shell_snapshot_concurrent_replays_keep_independent_readers::blocked_descriptor_path)
+# The same version-string mismatch at rust-v0.177.0, in an inline snapshot:
+# it records the session header as `OpenAI Codex (v0.0.0)` and the tag renders
+# `v0.177.0`. Fails identically on pristine rust-v0.177.0 under
+# ore-upstream-probe (run 48843094069, ubuntu-24.04).
+package(codex-tui) & test(=app::tests::session_lifecycle_requests::new_session_tests::cloud_fresh_session_refreshes_account_without_project_config)
