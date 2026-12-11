@@ -1,0 +1,51 @@
+# ore-blob-size — upstream's blob-size check, without upstream's Fence step.
+#
+# Upstream runs scripts/check_blob_size.py from blob-size-policy.yml, whose
+# first step is openai/fence, an egress-audit action. At rust-v0.177.0 its pin
+# moved to v0.12.2, whose launcher cannot execute its own binary on ore's runners
+# ("Failed to find executable .../bin/fence: Permission denied", on every run),
+# so the job failed before checkout. Fence runs in audit mode and gates
+# nothing; the check is the script. ore-ci calls this file instead, and
+# upstream's workflow is relocated like any other, so a Fence bump upstream no
+# longer reaches ore's CI or its series.
+#
+# Same script, same limit, same allowlist and the same clean-worktree assertion
+# as upstream's workflow.
+name: ore-blob-size
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Blob size policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ore-ci calls this only for pull requests (see its blob-size job), so the
+      # range is always the proposed diff.
+      - name: Check changed blob sizes
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/check_blob_size.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --max-bytes 512000 \
+            --allowlist .github/blob-size-allowlist.txt
+
+      - name: Check for a clean worktree
+        if: always() && !cancelled()
+        uses: ./.github/actions/check-clean-worktree
