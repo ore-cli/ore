@@ -57,7 +57,6 @@ fn static_entry(slug: &str, priority: i32) -> ModelInfo {
         priority,
         context_window: Some(400_000),
         max_context_window: Some(400_000),
-        used_fallback_model_metadata: false,
         ..model_info_from_slug(slug)
     }
 }
@@ -101,6 +100,13 @@ impl FakeDiscovery {
     fn serving(ids: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             outcome: FakeOutcome::Models(ids.iter().map(|id| discovered(id)).collect()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn serving_models(models: Vec<DiscoveredModel>) -> Arc<Self> {
+        Arc::new(Self {
+            outcome: FakeOutcome::Models(models),
             calls: AtomicUsize::new(0),
         })
     }
@@ -213,7 +219,6 @@ fn a_discovered_slug_the_catalog_does_not_know_is_still_selectable() {
             && synthesized.default_reasoning_level.is_none(),
         "an unknown model must not be sent a reasoning parameter it may reject"
     );
-    assert!(synthesized.used_fallback_model_metadata);
 }
 
 #[test]
@@ -910,8 +915,9 @@ async fn a_model_the_gateway_stopped_listing_keeps_its_metadata() {
         "a model the gateway stopped listing keeps its real limits, not a slug-shaped guess"
     );
     assert_eq!(info.display_name, "Curated unloaded-model");
-    assert!(
-        !info.used_fallback_model_metadata,
+    assert_ne!(
+        info.origin,
+        codex_models_manager::ModelOrigin::Synthetic,
         "resolving it must not be recorded as a metadata fallback"
     );
 }
@@ -1621,14 +1627,50 @@ fn a_model_the_gateway_describes_is_not_fallback_metadata() {
         ..discovered("Qwen3.8-27B")
     };
 
-    let merged = merge_catalog(vec![template], &[described, discovered("undescribed")]);
-    let flag = |slug: &str| {
-        merged
-            .iter()
-            .find(|model| model.slug == slug)
-            .map(|model| model.used_fallback_model_metadata)
-    };
+    let guessed = guessed_metadata(&[template], &[described, discovered("undescribed")]);
 
-    assert_eq!(flag("Qwen3.8-27B"), Some(false));
-    assert_eq!(flag("undescribed"), Some(true));
+    assert!(!guessed.contains("Qwen3.8-27B"));
+    assert!(guessed.contains("undescribed"));
+}
+
+#[tokio::test]
+async fn a_model_the_gateway_does_not_describe_resolves_as_synthetic() {
+    // Core reads Synthetic as "unknown model": a per-turn warning, and no use
+    // as a subagent, review or guardian model. A described model must escape
+    // that; an undescribed one must not.
+    let described = DiscoveredModel {
+        context_window: Some(262_144),
+        ..discovered("described")
+    };
+    let manager = manager_over(
+        vec![static_entry("provider-default", 0)],
+        FakeDiscovery::serving_models(vec![described, discovered("undescribed")]),
+    );
+    let catalog = manager
+        .model_catalog_with_origins(RefreshStrategy::Online, factory())
+        .await;
+    let origin_of = |slug: &str| {
+        catalog
+            .iter()
+            .find(|entry| entry.model.slug == slug)
+            .map(|entry| entry.origin)
+    };
+    assert_eq!(
+        origin_of("described"),
+        Some(codex_models_manager::ModelOrigin::Provider)
+    );
+    assert_eq!(
+        origin_of("undescribed"),
+        Some(codex_models_manager::ModelOrigin::Synthetic)
+    );
+
+    let config = ModelsManagerConfig::default();
+    assert_eq!(
+        manager.get_model_info("described", &config).await.origin,
+        codex_models_manager::ModelOrigin::Provider
+    );
+    assert_eq!(
+        manager.get_model_info("undescribed", &config).await.origin,
+        codex_models_manager::ModelOrigin::Synthetic
+    );
 }

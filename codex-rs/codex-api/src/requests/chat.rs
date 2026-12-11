@@ -12,6 +12,7 @@ use crate::provider::Provider;
 use crate::requests::headers::build_session_headers;
 use crate::requests::headers::insert_header;
 use crate::requests::headers::subagent_header;
+use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
@@ -225,11 +226,9 @@ impl<'a> ChatRequestBuilder<'a> {
                                 needs_block_list = true;
                                 items.push(chat_image_item(image));
                             }
-                            ContentItem::InputAudio { audio_url, .. } => {
+                            ContentItem::InputAudio { audio } => {
                                 needs_block_list = true;
-                                items.push(
-                                    json!({"type":"input_audio","input_audio": {"data": audio_url}}),
-                                );
+                                items.push(chat_audio_item(audio));
                             }
                         }
                     }
@@ -548,6 +547,19 @@ fn chat_image_item(image: &ImageReference) -> Value {
         }
         ImageReference::File { file_id } => {
             json!({"type":"text","text": format!("[image omitted: {file_id} is an OpenAI file reference this provider cannot fetch]")})
+        }
+    }
+}
+
+/// Audio follows images: a provider that is not OpenAI cannot fetch an OpenAI
+/// file reference, so it is named in text rather than sent as a dangling id.
+fn chat_audio_item(audio: &AudioReference) -> Value {
+    match audio {
+        AudioReference::Inline { audio_url } => {
+            json!({"type":"input_audio","input_audio": {"data": audio_url}})
+        }
+        AudioReference::File { file_id } => {
+            json!({"type":"text","text": format!("[audio omitted: {file_id} is an OpenAI file reference this provider cannot fetch]")})
         }
     }
 }
@@ -983,7 +995,9 @@ mod tests {
                     text: "transcribe this".to_string(),
                 },
                 ContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    audio: codex_protocol::models::AudioReference::Inline {
+                        audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    },
                 },
             ],
             phase: None,
