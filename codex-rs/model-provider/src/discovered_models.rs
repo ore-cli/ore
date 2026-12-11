@@ -237,11 +237,17 @@ impl fmt::Debug for GatewaySignIn {
 }
 
 impl GatewaySignIn {
+    /// Only an OAuth session has a sign-in to wait for; a gateway whose
+    /// credentials come from an exporter is probed as soon as it is asked.
     fn for_provider(provider: &SharedModelProvider) -> Option<Self> {
-        let manager = provider.gateway_auth_manager().ok().flatten()?;
+        let session = provider
+            .gateway_auth_manager()
+            .ok()
+            .flatten()?
+            .oauth_session()?;
         let auth_manager = provider.auth_manager()?;
         Some(Self {
-            config: manager.config().clone(),
+            config: session.config().clone(),
             changes: codex_login::subscribe_gateway_auth_status(&auth_manager.runtime_config()),
             signed_in: false,
         })
@@ -1075,6 +1081,15 @@ impl DiscoveringModelsManager {
 }
 
 impl ModelsManager for DiscoveringModelsManager {
+    /// The static catalog underneath is the one with load state; discovery runs
+    /// when a listing asks for it, as it always has.
+    fn ensure_initialized(
+        &self,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'_, ()> {
+        self.inner.ensure_initialized(http_client_factory)
+    }
+
     fn set_api_key_model_discovery_enabled(&self, enabled: bool) {
         self.discovery_enabled.store(enabled, Ordering::SeqCst);
         self.inner.set_api_key_model_discovery_enabled(enabled);
@@ -1351,9 +1366,7 @@ impl ModelProvider for DiscoveringModelProvider {
         self.inner.auth_recovery_messages()
     }
 
-    fn gateway_auth_manager(
-        &self,
-    ) -> std::io::Result<Option<Arc<codex_login::GatewayAuthManager>>> {
+    fn gateway_auth_manager(&self) -> std::io::Result<Option<Arc<crate::GatewayAuthManager>>> {
         self.inner.gateway_auth_manager()
     }
 
@@ -1430,6 +1443,67 @@ impl ModelProvider for DiscoveringModelProvider {
             .inner
             .models_manager_with_cache(config_model_catalog, cache);
         self.wrap(inner_manager, is_authoritative)
+    }
+
+    fn models_manager_with_settings(
+        &self,
+        config_model_catalog: Option<ModelsResponse>,
+        settings: codex_models_manager::manager::ModelCatalogSettings,
+    ) -> SharedModelsManager {
+        let is_authoritative = config_model_catalog.is_some();
+        let inner_manager = self
+            .inner
+            .models_manager_with_settings(config_model_catalog, settings);
+        self.wrap(inner_manager, is_authoritative)
+    }
+
+    // Everything below has a trait default that resolves from `info()` alone.
+    // The wrapped provider overrides them -- a shared credential runtime, the
+    // gateway's own auth composition, workspace routing -- so a default here
+    // would silently drop exactly what makes the provider work. Forward them.
+
+    fn runtime_auth(
+        &self,
+    ) -> Option<&(
+        Arc<codex_runtime_agent_instance::RuntimeAuthManager>,
+        codex_features::RuntimeAuthMode,
+    )> {
+        self.inner.runtime_auth()
+    }
+
+    fn api_provider_for_auth(&self, auth: Option<&CodexAuth>) -> CoreResult<Provider> {
+        self.inner.api_provider_for_auth(auth)
+    }
+
+    fn compose_auth(
+        &self,
+        resolved: ResolvedProviderAuth,
+    ) -> ModelProviderFuture<'_, CoreResult<ResolvedProviderAuth>> {
+        self.inner.compose_auth(resolved)
+    }
+
+    fn request_auth(
+        &self,
+        scope: Option<ProviderAuthScope>,
+    ) -> ModelProviderFuture<'_, CoreResult<ResolvedProviderAuth>> {
+        self.inner.request_auth(scope)
+    }
+
+    fn request_provider_and_auth(
+        &self,
+        scope: Option<ProviderAuthScope>,
+    ) -> ModelProviderFuture<'_, CoreResult<(Provider, ResolvedProviderAuth)>> {
+        self.inner.request_provider_and_auth(scope)
+    }
+
+    fn route_responses_api_provider<'a>(
+        &'a self,
+        provider: Provider,
+        auth: Option<&'a CodexAuth>,
+        routing_context: &'a crate::workspace_routing::WorkspaceRoutingContext,
+    ) -> ModelProviderFuture<'a, CoreResult<crate::ResolvedResponsesProvider>> {
+        self.inner
+            .route_responses_api_provider(provider, auth, routing_context)
     }
 }
 
