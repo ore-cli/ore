@@ -92,12 +92,30 @@ jobs:
       #     error: failed to run custom build command for `codex-bwrap`
       #
       # A probe that cannot build reports nothing, which is honest and useless.
+      #
+      # The same reasoning reaches past the build to the environment ore-ci's
+      # tests run in: bubblewrap, unprivileged user namespaces and DotSlash, as
+      # ore-ci's test job sets them up. Without them the Linux sandbox tests
+      # skip themselves here ("skipping sandbox test") and report a pass ore-ci
+      # never sees, and dotslash-backed helpers fail for a reason it never meets.
       - name: Install the system libraries the workspace needs
         run: |
           set -euo pipefail
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            pkg-config libcap-dev
+            pkg-config libcap-dev bubblewrap
+
+      - name: Enable unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
+      - name: Make DotSlash available in PATH
+        run: sudo cp "$(command -v dotslash)" /usr/local/bin/
 
       - name: Install the pinned Rust toolchain
         working-directory: upstream
