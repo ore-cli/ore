@@ -418,6 +418,9 @@ impl ModelProvider for GeminiModelProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
+            // A Responses `reasoning.summary` parameter; this wire's thinking is
+            // requested by ore's own client, which never reads this flag.
+            reasoning_summaries: false,
             // OpenAI-hosted tools with no `generateContent` counterpart. Gemini
             // does ground on Search, but only through its own `googleSearch`
             // tool, which has no ore `ToolSpec` spelling and which the tool
@@ -500,6 +503,7 @@ mod tests {
         assert_eq!(
             provider().capabilities(),
             ProviderCapabilities {
+                reasoning_summaries: false,
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,
