@@ -143,6 +143,10 @@ jobs:
         env:
           FILTER: ${{ inputs.filter }}
           PACKAGES: ${{ inputs.packages }}
+          # As ore-ci's test step sets it. Without it, five core tests at
+          # rust-v0.177.0 overflowed the stack here and reported red -- a
+          # verdict about this probe, not about the tests ore-ci runs.
+          RUST_MIN_STACK: "8388608"
         run: |
           set -uo pipefail
           # Naming packages keeps the build small AND sidesteps codex-voice-host,
