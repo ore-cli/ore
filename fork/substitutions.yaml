@@ -1268,6 +1268,11 @@ allowlist:
     # would make the sentence false, so ui-bare-product-name protects them and
     # the audit must not report them either.
     - Codex Cloud
+    # Same service, lower-case: ui-bare-product-name's lookahead already leaves
+    # `Codex [Cc]loud` alone, so listing only the capitalised form made the audit
+    # flag text the rule deliberately kept. rust-v0.162.0's cloud-client crate
+    # ("Codex cloud ThreadService") blocked the sync on exactly that mismatch.
+    - Codex cloud
     - Codex backend
     - Codex App Server
     - Codex app
