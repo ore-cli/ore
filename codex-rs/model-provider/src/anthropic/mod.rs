@@ -35,14 +35,14 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::WebSearchToolType;
 use codex_protocol::openai_models::default_input_modalities;
 
+use crate::ProviderCapabilities;
+use crate::RemoteCompactionSupport;
 use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::provider::ModelProvider;
 use crate::provider::ModelProviderFuture;
 use crate::provider::ProviderAccountResult;
 use crate::provider::ProviderAccountState;
-use crate::provider::ProviderCapabilities;
-use crate::provider::RemoteCompactionSupport;
 
 const ANTHROPIC_APPROVAL_REVIEW_MODEL: &str = "claude-sonnet-5";
 const ANTHROPIC_MEMORY_EXTRACTION_MODEL: &str = "claude-haiku-4-5";
