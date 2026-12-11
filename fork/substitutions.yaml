@@ -226,7 +226,7 @@ categories:
     - name: cli-command-in-help-text
       note: subcommand list is re-derived from `enum Subcommand` by --audit; this rule is the bulk rewrite.
       globs: ["codex-rs/**/*.rs", "codex-rs/**/*.txt", "**/*.md", "scripts/**/*.py", "scripts/**/*.sh", "codex-cli/scripts/**/*.sh", ".github/ISSUE_TEMPLATE/*.yml", ".github/**/*.md"]
-      pattern: '(?<![\w./-])codex(?= (?:agents|app|app-server|apply|archive|cloud|completion|debug|delete|doctor|exec|exec-server|execpolicy|features|fork|login|logout|mcp|mcp-server|migrate-rollouts|plugin|queue|remote-control|responses-api-proxy|resume|review|sandbox|stdio-to-uds|tcp-tunnel|unarchive|update)\b)'
+      pattern: '(?<![\w./-])codex(?= (?:agents|app|app-server|apply|archive|cloud|completion|debug|delete|doctor|exec|exec-server|execpolicy|features|fork|login|logout|mcp|mcp-server|migrate-nfs-db|migrate-rollouts|plugin|queue|remote-control|responses-api-proxy|resume|review|sandbox|stdio-to-uds|tcp-tunnel|unarchive|update)\b)'
       replace: '${bin}'
 
     - name: cli-command-before-flag
