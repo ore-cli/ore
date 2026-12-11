@@ -40,11 +40,14 @@ permissions:
   contents: read
 
 jobs:
-  # Three upstream checks that were already portable: plain ubuntu runners, no
-  # secrets, no Bazel. All three are `workflow_call`-only, so they need a
-  # caller; upstream's was blocking-ci.yml, which this fork does not run. They
-  # are the only upstream workflows fork/workflows.allow keeps live, precisely
-  # because a reusable workflow must sit in .github/workflows/ to be callable.
+  # Two upstream checks that were already portable: plain ubuntu runners, no
+  # secrets, no Bazel. Both are `workflow_call`-only, so they need a caller;
+  # upstream's was blocking-ci.yml, which this fork does not run. They are the
+  # only upstream workflows fork/workflows.allow keeps live, precisely because
+  # a reusable workflow must sit in .github/workflows/ to be callable.
+  #
+  # blob-size was a third until rust-v0.177.0's Fence pin stopped starting on
+  # ore's runners; ore-blob-size.yml runs the same upstream script without it.
   #
   # blob-size is pull-request-only. On a push it diffs against the event's
   # "before" SHA, which is unreachable in the runner's clone whenever the
@@ -53,7 +56,7 @@ jobs:
   # always has a real merge base, which is where the check earns its keep.
   blob-size:
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/blob-size-policy.yml
+    uses: ./.github/workflows/ore-blob-size.yml
   codespell:
     uses: ./.github/workflows/codespell.yml
   cargo-deny:
