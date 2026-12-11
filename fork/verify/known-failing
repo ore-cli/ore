@@ -559,7 +559,6 @@ package(codex-core) & test(yielded_skill_read_keeps_originating_turn_metadata)
 # so no executed call carries tool_result_metadata and these assertions see
 # Null. turn_start.rs is the demonstration: of its three cases, the one passing
 # analytics_enabled = Some(false) expects no metadata and passes on ore.
-package(codex-core) & test(code_mode_late_truncated_result_metadata_survives_waits)
 package(codex-core) & test(code_mode_result_metadata_follows_runtime_recording_enablement)
 package(codex-core) & test(code_mode_result_metadata_keeps_prepared_call_binding_across_runtime_refresh)
 package(codex-core) & test(direct_result_metadata_retained_budget_preserves_resource_access)
@@ -574,27 +573,16 @@ package(codex-app-server) & test(tool_call_metadata_stays_out_of_raw_response_it
 #   assert_eq!(requests.len(), expected_requests);
 package(codex-app-server) & test(login_account_chatgpt_device_code_succeeds_and_notifies)
 package(codex-app-server) & test(/^suite::v2::auth_storage_originator::/)
-package(codex-cli) & test(foreground_update_respects_consent_and_reports_unconfirmed)
 # worktree.rs's daemon sibling of interactive_worktree_start_and_fork_bind_owner_before_turn,
 # dying on the same wait:
 #   tokio::time::timeout(10s, metric_rx.recv()).await?
 #       .context("metrics export while the TUI is running")?;
 package(codex-cli) & test(daemon_worktree_start_and_fork_bind_owner_before_turn)
-# guardian_stateful_async_tests.rs routes every case through
-# guardian_v2_routes_scoped_tool_approvals. It sets `[analytics] enabled = true`
-# with its own otlp-http collector, then waits on both seams: the context metric
-# (guardian_v2.rs:1614) and codex_guardian_v2_classification analytics events.
-#   timeout(TIMEOUT, responses_state.context_metrics_recorded.notified())
-# All twelve cases passed on pristine rust-v0.161.0 under ore-upstream-probe on
-# ubuntu-24.04, and failed on the candidate with "deadline has elapsed" once
-# the guardian prompt copies stopped being rewritten.
-package(codex-app-server) & test(classifier_modes_preserve_approval_matrix)
 
 # --- (3) feedback force-off -------------------------------------------------
 # feedback.rs expects the log-write warning that suggests /feedback. Upstream
 # picks LOG_WRITE_WARNING_WITHOUT_FEEDBACK when feedback is off
 # (app-server/src/log_write_warning.rs), so ore sends the shorter one.
-package(codex-app-server) & test(feedback_upload_includes_sqlite_flush_and_query_failures)
 # The TUI submission is refused by the config gate before it reaches the
 # thread lookup the test expects to fail:
 #   assert!(format!("{error:#}").contains("invalid thread id"));
@@ -628,7 +616,6 @@ package(codex-cli) & test(packaged_daemon_bootstrap_seeds_local_package)
 package(codex-cli) & test(packaged_daemon_restart_seeds_local_package)
 package(codex-cli) & test(packaged_daemon_start_and_explicit_replacement)
 package(codex-cli) & test(auto_daemon_start_attaches_to_shared_server)
-package(codex-cli) & test(bedrock_onboarding_leaves_a_running_daemon_untouched)
 package(codex-cli) & test(fresh_daemon_requires_confirmation_to_disable_shared_features)
 package(codex-cli) & test(incompatible_daemon_can_cancel)
 package(codex-cli) & test(incompatible_daemon_can_restart_with_confirmed_settings)
@@ -639,3 +626,82 @@ package(codex-cli) & test(stopped_daemon_requires_confirmation_to_disable_persis
 # snapshot. It passes on the candidate, where the snapshot is regenerated, and
 # on a pristine rust-v0.161.0.
 package(codex-tui) & test(auto_daemon_start_failure_exits_with_manual_fallback_hint)
+
+# ---------------------------------------------------------------- rust-v0.177.0
+# Each entry below failed on the assembled rust-v0.177.0 candidate on Linux,
+# passed on pristine rust-v0.177.0 (podman ubuntu-24.04, and ore-upstream-probe
+# for app-server), and passed with only its seam reverted in a candidate
+# worktree. Failures in the same run that were rebrand-copy bugs were fixed in
+# fork/substitutions.yaml instead.
+
+# --- (1) analytics force-off ------------------------------------------------
+# MCP `_meta` is captured only while analytics is on (core/src/tools/handlers/mcp.rs):
+#   let result_metadata_capture_allowed = invocation.session.services
+#       .analytics_events_client.is_enabled() && .. is_host_owned_apps);
+# Renamed from code_mode_late_truncated_result_metadata_survives_waits. Only the
+# Direct cases of the tool_lifecycle test assert on tool_result_metadata; its
+# code_mode cases pass on ore.
+package(codex-core) & test(code_mode_late_result_metadata_with_large_arguments_survives_waits)
+package(codex-core) & test(mcp_result_processing_precedes_completion::direct_)
+# These inject their own enabled AnalyticsEventsClient, but session.rs replaces it:
+#   let analytics_events_client = if config.analytics_enabled == Some(false) {
+#       .. AnalyticsEventsClient::disabled()
+# so no analytics event is ever sent:
+#   mcp_turn_metadata.rs:1323  reviews == []
+#   network_approval.rs        "expected analytics for the terminal's network review"
+#   mcp_auth_elicitation.rs    "expected one refresh event, received []"
+# (network_approval is ignored off Linux; its two cases failed on Linux.)
+package(codex-core) & test(apps_prompt_with_auto_review_routes_actual_mcp_approval_to_guardian)
+package(codex-core) & test(background_network_approval_uses_current_review_settings_and_original_execution)
+package(codex-core) & test(mcp_refresh_reports_distinct_reasons_after_thread_start)
+# tui/src/terminal_size_telemetry.rs:
+#   OtelExporterKind::Statsig => config.analytics_enabled != Some(false),
+# so the first case (statsig, analytics unset) reads false where upstream reads true.
+package(codex-tui) & test(terminal_size_telemetry_respects_reloaded_exporter_and_consent)
+# Renamed from classifier_modes_preserve_approval_matrix and refiled from the
+# BYO-metrics group: the failing cases wait on analytics, not on the metric.
+# guardian_v2.rs gates
+#   if matches!(lifecycle, ThreadLifecycle::New) && matches!(scope, AllTools) ..
+#       wait_for_matching_analytics_event(.. "codex_guardian_v2_classification" ..)
+#       wait_for_matching_analytics_event(.. "codex_turn_event" ..)
+# These five are exactly the ThreadLifecycle::New cases; the other seven skip
+# the wait and pass on ore.
+package(codex-app-server) & test(=suite::v2::guardian_v2::stateful_async::conversation_classifier_preserves_approval_matrix::low)
+package(codex-app-server) & test(=suite::v2::guardian_v2::stateful_async::conversation_classifier_preserves_approval_matrix::high)
+# Substring, not `=`: known_failing_check reads a final `::failed` as a
+# parameterised function. It matches this case alone (the sibling is
+# failure_after_early_score).
+package(codex-app-server) & test(conversation_classifier_preserves_approval_matrix::failed)
+package(codex-app-server) & test(=suite::v2::guardian_v2::stateful_async::conversation_classifier_preserves_approval_matrix::failure_after_early_score)
+package(codex-app-server) & test(=suite::v2::guardian_v2::stateful_async::conversation_classifier_preserves_approval_matrix::mandatory_review)
+
+# --- (2) feedback force-off -------------------------------------------------
+# tui/src/chatwidget.rs: self.config.feedback_enabled.then_some(feedback_audience),
+# so Enter on the note view sends no SubmitFeedback.
+package(codex-tui) & test(live_app_server_turn_started_sets_feedback_turn_id)
+# chatwidget/safety_recourse.rs: `if chat.config.feedback_enabled {` adds "Give
+# feedback"; without it there is no option 5 and no OpenFeedbackConsent.
+package(codex-tui) & test(daybreak_refusal_offers_enable_for_the_next_turn)
+# Renamed from feedback_upload_includes_sqlite_flush_and_query_failures. The
+# config gate rejects feedback/upload ("sending feedback is disabled by
+# configuration"), and the log-write warning is the one without /feedback.
+package(codex-app-server) & test(=suite::v2::feedback::feedback_upload_recovers_persisted_evidence_and_reports_sqlite_failures)
+
+# --- (3) daemon-autoupdate-off ----------------------------------------------
+# load_settings forces auto_update_enabled = false, so bootstrap reports
+# autoUpdateEnabled=false (app_server_daemon.rs:96), never binds the updater
+# socket the bind-failure test plants (:119, bootstrap succeeds), and leaves no
+# app-server-updater.pid for the busybox test (:497, Linux-only).
+package(codex-cli) & test(=bootstrap_updater_is_ready_in_deep_codex_home)
+package(codex-cli) & test(=bootstrap_reports_updater_bind_failure)
+package(codex-cli) & test(=managed_daemon_and_updater_start_with_busybox_ps)
+
+# --- (4) tui-ore-animation --------------------------------------------------
+# ore's welcome crystal schedules a frame on every render, so the PTY never
+# goes idle. daemon_startup.rs re-sends "3" only from a 250ms-idle select
+# branch ("Retry the main menu shortcut until the submenu appears"), so the
+# sign-in submenu never opens and the test times out waiting for
+# UseAmazonBedrock. It passes with the frame loop disabled. Supersedes the
+# entry for bedrock_onboarding_leaves_a_running_daemon_untouched, which
+# upstream renamed.
+package(codex-cli) & test(=bedrock_onboarding_starts_runtime_thread_with_running_daemon_credentials)
