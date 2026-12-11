@@ -68,12 +68,12 @@ use tokio::time::timeout;
 use tracing::info;
 use tracing::warn;
 
+use crate::ProviderCapabilities;
 use crate::auth::ProviderAuthScope;
 use crate::auth::ResolvedProviderAuth;
 use crate::provider::ModelProvider;
 use crate::provider::ModelProviderFuture;
 use crate::provider::ProviderAccountResult;
-use crate::provider::ProviderCapabilities;
 use crate::provider::ProviderUnauthorizedRecovery;
 use crate::provider::SharedModelProvider;
 
