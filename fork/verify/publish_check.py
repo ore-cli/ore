@@ -34,8 +34,11 @@ from pathlib import Path
 
 # Each pattern is (regex, what it means, why it must not ship).
 FORBIDDEN = [
+    # `runner` is GitHub's hosted-runner account on both platforms, as the
+    # Linux pattern below already allows; upstream's macOS workflows clear
+    # space under /Users/runner/ (rust-v0.177.0's full-nextest-platform).
     (
-        re.compile(r"/Users/[a-z][a-z0-9._-]*/", re.I),
+        re.compile(r"/Users/(?!runner/)[a-z][a-z0-9._-]*/", re.I),
         "a macOS home directory",
         "names the maintainer's account and local layout",
     ),
