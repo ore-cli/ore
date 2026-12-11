@@ -264,6 +264,7 @@ fn gemini_model(
         availability_nux: None,
         upgrade: None,
         model_messages: Some(ModelMessages {
+            persistent_turn_budget: None,
             apps: None,
             plugins: None,
             instructions_template: Some(BASE_INSTRUCTIONS.into()),
