@@ -598,6 +598,25 @@ categories:
       # this pattern to match on a second pass.
       pattern: 'curl -fsSL (?P<url>\S+) \| CODEX_NON_INTERACTIVE=1 sh'
       replace: 'curl -fsSL \g<url> -o \"${TMPDIR:-/tmp}/ore-install.sh\" && CODEX_NON_INTERACTIVE=1 sh \"${TMPDIR:-/tmp}/ore-install.sh\"'
+      # Absorbed upstream at rust-v0.166.0, which builds the command as
+      # `s=$(curl -fsSL <url>) && CODEX_NON_INTERACTIVE=1 eval "$s"` -- a failed
+      # download fails the command. Optional so older bases still get the fix;
+      # delete the rule once the series base is rust-v0.166.0 or later.
+      optional: true
+
+    - name: update-command-offline-test-host
+      note: >
+        rust-v0.166.0's standalone_unix_update_fails_when_installer_download_fails
+        swaps `https://chatgpt.com` out of the update command for file:///dev/null and
+        asserts the swap happened. hosted-install-sh-url points that command at
+        github.com, so the test's own literal replaced nothing and the assertion
+        failed on the assembled tree only. The test's copy follows the command's host.
+      files: [codex-rs/tui/src/update_action.rs]
+      rust_literals_only: false
+      pattern: '\.replace\("https://chatgpt\.com", "file:///dev/null"\)'
+      replace: '.replace("https://github.com", "file:///dev/null")'
+      # since: rust-v0.166.0 -- matches nothing at older bases.
+      optional: true
 
     - name: config-home-in-help-text
       note: >
