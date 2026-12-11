@@ -514,5 +514,35 @@ fn brew_is_detected_on_macos_prefixes() {
     );
 }
 
+/// The tap ships Linux archives, and a Linux brew install classified as
+/// `Other` is sent to the generic install page instead of `brew upgrade`.
+#[test]
+fn brew_is_detected_on_linux_prefixes() {
+    for exe in [
+        "/home/linuxbrew/.linuxbrew/bin/codex",
+        "/home/user/.linuxbrew/bin/codex",
+    ] {
+        let context = InstallContext::from_exe_with_codex_home(
+            /*is_macos*/ false,
+            /*current_exe*/ Some(Path::new(exe)),
+            /*method_override*/ None,
+            /*codex_home*/ None,
+        );
+        assert_eq!(InstallMethod::Brew, context.method, "{exe}");
+    }
+}
+
+/// /usr/local is a Homebrew prefix on macOS and an ordinary one elsewhere.
+#[test]
+fn usr_local_is_not_brew_off_macos() {
+    let context = InstallContext::from_exe_with_codex_home(
+        /*is_macos*/ false,
+        /*current_exe*/ Some(Path::new("/usr/local/bin/codex")),
+        /*method_override*/ None,
+        /*codex_home*/ None,
+    );
+    assert_eq!(InstallMethod::Other, context.method);
+}
+
 #[path = "bundle_tests.rs"]
 mod bundle_tests;
