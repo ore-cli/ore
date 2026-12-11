@@ -188,13 +188,11 @@ async fn otel_exporters_resolve_to_none_when_the_config_is_silent() {
 /// re-runs this crate with `--cargo-profile release`.
 #[test]
 fn a_statsig_metrics_exporter_installs_no_otel_provider() {
-    let codex_home = TempDir::new().expect("tempdir");
     let settings = OtelSettings {
         headers_helper: None,
         environment: "fork-invariants".to_string(),
         service_name: "fork-invariants".to_string(),
         service_version: "0.0.0".to_string(),
-        codex_home: codex_home.path().to_path_buf(),
         exporter: OtelExporter::None,
         trace_exporter: OtelExporter::None,
         metrics_exporter: OtelExporter::Statsig,
