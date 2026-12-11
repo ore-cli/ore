@@ -350,6 +350,7 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
         encrypted_function_args,
         call_id,
         internal_chat_message_metadata_passthrough,
+        ..
     } = item
     else {
         return item;
@@ -363,6 +364,8 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
             encrypted_function_args,
             call_id,
             internal_chat_message_metadata_passthrough,
+            encrypted_content: None,
+            status: None,
         };
     };
 
@@ -375,6 +378,8 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
             encrypted_function_args,
             call_id,
             internal_chat_message_metadata_passthrough,
+            encrypted_content: None,
+            status: None,
         },
         // The body was carried as `{"input": "<body>"}`; the handler wants it raw.
         ChatToolKind::Freeform => {
@@ -394,6 +399,7 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
                 namespace: binding.tool_name.namespace.clone(),
                 input,
                 internal_chat_message_metadata_passthrough,
+                encrypted_content: None,
             }
         }
     }

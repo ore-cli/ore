@@ -127,6 +127,7 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
         config
             .features
             .enabled(Feature::ConcurrentReasoningSummaries),
+        /*output_token_replay_enabled*/ false,
         /*attestation_provider*/ None,
         config.http_client_factory(),
         config.workspace_routing_context(),
@@ -154,6 +155,8 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
+        encrypted_content: None,
+        status: None,
     });
 
     let mut stream = client_session
