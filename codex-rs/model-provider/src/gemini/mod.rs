@@ -264,7 +264,7 @@ fn gemini_model(
         model_messages: Some(ModelMessages {
             apps: None,
             plugins: None,
-            instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
+            instructions_template: Some(BASE_INSTRUCTIONS.into()),
             content_filter_guidance: None,
             approvals: None,
             collaboration_modes: None,
