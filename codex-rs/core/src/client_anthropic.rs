@@ -142,11 +142,7 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(super::ClientRouting::ConfiguredProvider)
                 .await?;
-            let transport = self.client.build_api_transport(
-                &client_setup.api_provider,
-                ANTHROPIC_MESSAGES_ENDPOINT,
-                client_setup.redirect_policy,
-            )?;
+            let transport = client_setup.build_api_transport(ANTHROPIC_MESSAGES_ENDPOINT)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -194,13 +190,14 @@ impl ModelClientSession {
                 Ok(stream) => {
                     let stream =
                         super::chat::resolve_chat_tool_calls(stream, tools.bindings.clone());
-                    let (stream, _) = map_response_stream(
+                    let stream = map_response_stream(
                         stream,
                         session_telemetry.clone(),
                         inference_trace_attempt,
                         Arc::clone(&self.client.state.provider),
                         // These wires carry no Responses client_metadata for contributors to fill.
                         Vec::new(),
+                        /*last_response_tx*/ None,
                     );
                     return Ok(stream);
                 }

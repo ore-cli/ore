@@ -157,6 +157,7 @@ fn manager_over(
             ModelsResponse {
                 models: static_models,
             },
+            codex_models_manager::ModelOrigin::Bundled,
         )),
         discovery,
         /*auth_manager*/ None,
@@ -680,6 +681,7 @@ async fn a_gateway_that_never_answers_keeps_the_static_catalog() {
             ModelsResponse {
                 models: static_models.clone(),
             },
+            codex_models_manager::ModelOrigin::Bundled,
         )),
         Arc::new(ProviderModelListDiscovery::with_timeout(
             provider,

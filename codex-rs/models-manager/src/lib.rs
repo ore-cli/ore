@@ -16,6 +16,7 @@ pub use config::ModelsManagerConfig;
 pub use lookup::CatalogLookupPurpose;
 pub use originator::ModelCatalogOriginator;
 pub use manager::construct_model_info_from_candidates;
+pub use originator::ModelCatalogOriginator;
 
 /// Load the bundled model catalog shipped with `codex-models-manager`.
 pub fn bundled_models_response()

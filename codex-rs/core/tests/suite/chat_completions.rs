@@ -68,6 +68,9 @@ fn chat_provider(server: &MockServer) -> ModelProviderInfo {
         supports_websockets: false,
         supports_standalone_web_search: false,
         capabilities: None,
+        project_id: None,
+        location: None,
+        credential_file: None,
     }
 }
 
