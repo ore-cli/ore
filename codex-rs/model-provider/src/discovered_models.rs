@@ -790,11 +790,7 @@ fn synthesize_model_info(
     priority: i32,
 ) -> ModelInfo {
     let base = match template {
-        Some(template) => ModelInfo {
-            // Marks the metadata as guessed for anything downstream that cares.
-            used_fallback_model_metadata: true,
-            ..template.clone()
-        },
+        Some(template) => template.clone(),
         None => model_info_from_slug(&discovered.id),
     };
     let (context_window, max_context_window, auto_compact_token_limit) =
@@ -841,13 +837,27 @@ fn synthesize_model_info(
         context_window,
         max_context_window,
         auto_compact_token_limit,
-        // Fallback means ore does not know the model's limits. When the gateway
-        // states its context window it does, and core reads this flag as
-        // "unknown model": a warning on every turn, and no use as a subagent,
-        // review or guardian model.
-        used_fallback_model_metadata: discovered.context_window.is_none(),
         ..base
     }
+}
+
+/// The discovered ids whose metadata ore had to guess: no static entry describes
+/// them and the gateway did not state a context window. Core reads
+/// `ModelOrigin::Synthetic` as "unknown model" -- a warning on every turn, and no
+/// use as a subagent, review or guardian model -- so a model the gateway DOES
+/// describe must not land here, and one it does not must.
+pub(crate) fn guessed_metadata(
+    static_models: &[ModelInfo],
+    discovered: &[DiscoveredModel],
+) -> HashSet<String> {
+    discovered
+        .iter()
+        .filter(|model| {
+            model.context_window.is_none()
+                && static_metadata_for(&model.id, static_models).is_none()
+        })
+        .map(|model| model.id.clone())
+        .collect()
 }
 
 /// Serves a provider's discovered catalog, falling back to `inner`.
@@ -862,6 +872,8 @@ pub(crate) struct DiscoveringModelsManager {
     /// The last successful merge. Also the answer for `Offline`, which must not
     /// open a socket.
     merged: RwLock<Option<Vec<ModelInfo>>>,
+    /// Slugs in `merged` whose metadata was guessed; see [`guessed_metadata`].
+    guessed: RwLock<HashSet<String>>,
     /// Whether the last probe failed. A failure is a cached answer too: without
     /// it, an unreachable gateway costs the discovery timeout on every session
     /// start, because failure clears `merged` and `OnlineIfUncached` only
@@ -892,6 +904,7 @@ impl DiscoveringModelsManager {
             inner,
             discovery,
             merged: RwLock::new(None),
+            guessed: RwLock::new(HashSet::new()),
             probe_failed: RwLock::new(false),
             merged_complete: RwLock::new(true),
             discovery_enabled: AtomicBool::new(true),
@@ -974,8 +987,9 @@ impl DiscoveringModelsManager {
                     discovered = discovered.models.len(),
                     "provider model list discovered"
                 );
+                let guessed = guessed_metadata(&static_models, &discovered.models);
                 let merged = merge_catalog(static_models, &discovered.models);
-                self.remember_merged(merged.clone(), discovered.complete)
+                self.remember_merged(merged.clone(), guessed, discovered.complete)
                     .await;
                 ModelsResponse { models: merged }
             }
@@ -1003,32 +1017,52 @@ impl DiscoveringModelsManager {
     /// until the next forced refresh -- 180s in the app-server, where a worker
     /// polls on that interval. A success is the strongest possible evidence the
     /// gateway is back.
-    async fn remember_merged(&self, merged: Vec<ModelInfo>, complete: bool) {
+    async fn remember_merged(
+        &self,
+        merged: Vec<ModelInfo>,
+        guessed: HashSet<String>,
+        complete: bool,
+    ) {
         *self.probe_failed.write().await = false;
+        *self.guessed.write().await = guessed;
         *self.merged_complete.write().await = complete;
         *self.merged.write().await = Some(merged);
     }
 
     async fn forget_merged(&self, static_models: Vec<ModelInfo>) -> ModelsResponse {
         *self.merged.write().await = None;
+        self.guessed.write().await.clear();
         *self.probe_failed.write().await = true;
         ModelsResponse {
             models: static_models,
         }
     }
 
-    async fn lookup_model_info(&self, model: &str, config: &ModelsManagerConfig) -> ModelInfo {
+    async fn lookup_model_info(&self, model: &str, config: &ModelsManagerConfig) -> CatalogModel {
         let merged = self.get_remote_models().await;
         if merged.iter().any(|known| known.slug == model) {
-            return construct_model_info_from_candidates(model, &merged, config);
+            let origin = self.discovered_origin(model).await;
+            return construct_model_info_from_candidates(model, &merged, origin, config);
         }
         // Fall back to what the provider shipped, which still knows this
-        // model's real limits, before anyone guesses from the slug.
+        // model's real limits, before anyone guesses from the slug. The static
+        // manager resolves it with the origin its own catalog carries.
         let static_models = self.inner.get_remote_models().await;
         if static_models.iter().any(|known| known.slug == model) {
-            return construct_model_info_from_candidates(model, &static_models, config);
+            return self.inner.get_model_info(model, config).await;
         }
-        construct_model_info_from_candidates(model, &merged, config)
+        // Nothing matches, so this resolves to a guess and reports Synthetic.
+        construct_model_info_from_candidates(model, &merged, ModelOrigin::Provider, config)
+    }
+
+    /// The origin of a model the gateway listed: Synthetic when ore guessed its
+    /// metadata, Provider otherwise -- the listing is the provider advertising it.
+    async fn discovered_origin(&self, slug: &str) -> ModelOrigin {
+        if self.guessed.read().await.contains(slug) {
+            ModelOrigin::Synthetic
+        } else {
+            ModelOrigin::Provider
+        }
     }
 
     async fn merged_or(&self, static_models: Vec<ModelInfo>) -> Vec<ModelInfo> {
@@ -1067,7 +1101,7 @@ impl ModelsManager for DiscoveringModelsManager {
         &'a self,
         model: &'a str,
         config: &'a ModelsManagerConfig,
-    ) -> ModelsManagerFuture<'a, ModelInfo> {
+    ) -> ModelsManagerFuture<'a, CatalogModel> {
         Box::pin(async move {
             let mut info = self.lookup_model_info(model, config).await;
             if info.apply_patch_tool_type.is_none() {
@@ -1106,6 +1140,7 @@ impl ModelsManager for DiscoveringModelsManager {
             )
             .await
             .models;
+            let guessed = self.guessed.read().await.clone();
             let advertised: Vec<String> = self
                 .merged
                 .read()
@@ -1120,7 +1155,9 @@ impl ModelsManager for DiscoveringModelsManager {
             models
                 .into_iter()
                 .map(|model| {
-                    let origin = if advertised.contains(&model.slug) {
+                    let origin = if guessed.contains(&model.slug) {
+                        ModelOrigin::Synthetic
+                    } else if advertised.contains(&model.slug) {
                         ModelOrigin::Provider
                     } else {
                         static_origins
@@ -1128,7 +1165,10 @@ impl ModelsManager for DiscoveringModelsManager {
                             .find(|entry| entry.model.slug == model.slug)
                             .map_or(ModelOrigin::Provider, |entry| entry.origin)
                     };
-                    CatalogModel { model, origin }
+                    CatalogModel {
+                        model: Arc::new(model),
+                        origin,
+                    }
                 })
                 .collect()
         })
