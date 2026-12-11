@@ -43,6 +43,8 @@ use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::create_client_for_route_async;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::WireApi;
+use codex_models_manager::CatalogModel;
+use codex_models_manager::ModelOrigin;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::cache::ModelsCache;
 use codex_models_manager::manager::ModelsManager;
@@ -329,17 +331,15 @@ impl ProviderModelListDiscovery {
         let list_url = api_provider.url_for_path(DISCOVERY_PATH);
         let info_url = api_provider.url_for_path(INFO_PATH);
 
-        let mut headers = api_provider.headers.clone();
         let auth: SharedAuthProvider = self
             .provider
             .api_auth()
             .await
             .map_err(|err| DiscoveryError::new(format!("no usable credential: {err}")))?;
-        headers.extend(
-            auth.resolve_auth_headers()
-                .await
-                .map_err(|err| DiscoveryError::new(format!("credential not resolvable: {err}")))?,
-        );
+        let mut headers = auth
+            .apply_auth_headers(api_provider.headers.clone())
+            .await
+            .map_err(|err| DiscoveryError::new(format!("credential not resolvable: {err}")))?;
 
         let client = create_client_for_route_async(
             http_client_factory,
@@ -931,7 +931,7 @@ impl DiscoveringModelsManager {
         match refresh_strategy {
             // Offline is a promise to the caller that nothing will be sent, and
             // the picker is shown on that path while the machine is on a plane.
-            RefreshStrategy::Offline => {
+            RefreshStrategy::Offline | RefreshStrategy::InMemory => {
                 return ModelsResponse {
                     models: self.merged_or(static_models).await,
                 };
@@ -1087,6 +1087,51 @@ impl ModelsManager for DiscoveringModelsManager {
             refresh_strategy,
             http_client_factory,
         ))
+    }
+
+    /// A model the gateway listed is `Provider`, whatever the static catalog says:
+    /// the guardian reviewer trusts provider-advertised models and skips `Bundled`
+    /// ones, and a listing is exactly the provider advertising it. Anything else
+    /// keeps the origin the static catalog gave it.
+    fn model_catalog_with_origins(
+        &self,
+        refresh_strategy: RefreshStrategy,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'_, Vec<CatalogModel>> {
+        Box::pin(async move {
+            let models = DiscoveringModelsManager::raw_model_catalog(
+                self,
+                refresh_strategy,
+                http_client_factory.clone(),
+            )
+            .await
+            .models;
+            let advertised: Vec<String> = self
+                .merged
+                .read()
+                .await
+                .as_ref()
+                .map(|merged| merged.iter().map(|model| model.slug.clone()).collect())
+                .unwrap_or_default();
+            let static_origins = self
+                .inner
+                .model_catalog_with_origins(RefreshStrategy::InMemory, http_client_factory)
+                .await;
+            models
+                .into_iter()
+                .map(|model| {
+                    let origin = if advertised.contains(&model.slug) {
+                        ModelOrigin::Provider
+                    } else {
+                        static_origins
+                            .iter()
+                            .find(|entry| entry.model.slug == model.slug)
+                            .map_or(ModelOrigin::Provider, |entry| entry.origin)
+                    };
+                    CatalogModel { model, origin }
+                })
+                .collect()
+        })
     }
 
     fn get_remote_models(&self) -> ModelsManagerFuture<'_, Vec<ModelInfo>> {

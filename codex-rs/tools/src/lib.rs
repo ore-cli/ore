@@ -1,8 +1,8 @@
 //! Shared tool definitions and Responses API tool primitives that can live
 //! outside `codex-core`.
 
-mod catalog_tool_message;
 mod anthropic_tools;
+mod catalog_tool_message;
 mod chat_completions_tools;
 mod code_mode;
 mod dynamic_tool;
@@ -32,6 +32,7 @@ pub use catalog_tool_message::with_catalog_tool_message;
 pub use code_mode::CodeModeSchemaOptions;
 pub use anthropic_tools::AnthropicTools;
 pub use anthropic_tools::create_tools_json_for_anthropic_api;
+pub use catalog_tool_message::with_catalog_tool_message;
 pub use chat_completions_tools::ChatCompletionsTools;
 pub use chat_completions_tools::ChatToolBinding;
 pub use chat_completions_tools::ChatToolBindings;
