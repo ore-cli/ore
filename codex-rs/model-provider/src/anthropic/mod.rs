@@ -263,7 +263,6 @@ fn anthropic_model(
         upgrade: None,
         model_messages: Some(ModelMessages {
             instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
-            instructions_variables: None,
             content_filter_guidance: None,
             approvals: None,
             collaboration_modes: None,
@@ -446,8 +445,6 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            // Namespaced tools are flattened onto the wire, so they stay usable.
-            namespace_tools: true,
             // OpenAI-hosted tools with no Messages API counterpart.
             image_generation: false,
             web_search: false,
@@ -526,7 +523,6 @@ mod tests {
         assert_eq!(
             provider().capabilities(),
             ProviderCapabilities {
-                namespace_tools: true,
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,

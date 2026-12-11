@@ -262,7 +262,6 @@ fn gemini_model(
         upgrade: None,
         model_messages: Some(ModelMessages {
             instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
-            instructions_variables: None,
             content_filter_guidance: None,
             approvals: None,
             collaboration_modes: None,
@@ -419,8 +418,6 @@ impl ModelProvider for GeminiModelProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            // Namespaced tools are flattened onto the wire, so they stay usable.
-            namespace_tools: true,
             // OpenAI-hosted tools with no `generateContent` counterpart. Gemini
             // does ground on Search, but only through its own `googleSearch`
             // tool, which has no ore `ToolSpec` spelling and which the tool
@@ -503,7 +500,6 @@ mod tests {
         assert_eq!(
             provider().capabilities(),
             ProviderCapabilities {
-                namespace_tools: true,
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,
