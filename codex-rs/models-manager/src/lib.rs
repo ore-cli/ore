@@ -14,7 +14,6 @@ pub use catalog::ModelOrigin;
 pub use codex_protocol::auth::AuthMode;
 pub use config::ModelsManagerConfig;
 pub use lookup::CatalogLookupPurpose;
-pub use originator::ModelCatalogOriginator;
 pub use manager::construct_model_info_from_candidates;
 pub use originator::ModelCatalogOriginator;
 
