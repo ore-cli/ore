@@ -874,7 +874,14 @@ categories:
         ore daemon refused its own package: "local Ore package is missing
         bin/codex". The macOS CodexCLI.app branch is left alone: ore's package
         builds no app bundle, so it is never taken.
-      files: [codex-rs/app-server-daemon/src/prepare_install.rs]
+        release_pruning.rs (rust-v0.162.0+) admits a release for pruning only if
+        its manifest entrypoint is `bin/codex`, and skips the installer's alias
+        only if it points there; with ore's `bin/ore` no old ore release was
+        ever retired.
+      files:
+        - codex-rs/app-server-daemon/src/prepare_install.rs
+        # Absent before rust-v0.162.0, where it matches nothing.
+        - codex-rs/app-server-daemon/src/release_pruning.rs
       rust_literals_only: false
       pattern: '"bin/codex(?P<exe>(?:\.exe)?)"'
       replace: '"bin/${bin}\g<exe>"'
@@ -895,7 +902,13 @@ categories:
       note: >
         The alias half of daemon-prepared-install-entrypoint-is-ore: the bare
         `"codex"` passed to join() and Path::new() names the installer's alias.
-      files: [codex-rs/app-server-daemon/src/prepare_install.rs]
+        release_pruning.rs skips that alias by name, and seeds_full_package
+        stages one beside the `bin/ore` its fixtures rule gives the package.
+      files:
+        - codex-rs/app-server-daemon/src/prepare_install.rs
+        # Both absent before rust-v0.162.0's pruning, where they match nothing.
+        - codex-rs/app-server-daemon/src/release_pruning.rs
+        - codex-rs/app-server-daemon/src/prepare_install_tests.rs
       rust_literals_only: false
       pattern: '(?<=\()"codex"(?=\))'
       replace: '"${bin}"'
@@ -1081,9 +1094,14 @@ categories:
         and so must name the same file the legacy fixture wrote. Each is
         resolved through managed_codex_bin(), which names the entrypoint ore. The
         `echo codex 1.1.0` version banner stays: the parser reads the second word.
+        rust-v0.177.0 adds two more: the resource-only update copies the
+        release's binary to `'{root}/releases/{next_release}/codex'`, and the
+        stale release the no-op update must retire declares
+        `"entrypoint": "bin/codex"` beside a `bin/ore` -- a manifest the pruner
+        rightly refuses.
       files: [codex-rs/app-server-daemon/src/update_loop_tests.rs]
       rust_literals_only: false
-      pattern: '(?P<lead>\.join\("(?:current/)?(?:bin/)?|/bin/|/releases/\{release\}/)codex(?=[''"])'
+      pattern: '(?P<lead>\.join\("(?:current/)?(?:bin/)?|/bin/|/releases/\{(?:release|next_release)\}/|"entrypoint": "bin/)codex(?=[''"])'
       replace: '\g<lead>${bin}'
 
   # ------------------------------------------------------------------------ URLs
