@@ -46,6 +46,14 @@ on:
         required: false
         type: boolean
         default: false
+      series:
+        description: "series branch to assemble instead of delta, e.g. sync-delta/staging-rust-v0.177.0 (fixes valid only at the new tag)"
+        required: false
+        type: string
+      base:
+        description: "upstream tag the series branch sits on (required with series)"
+        required: false
+        type: string
 
 # Shared with ore-sync-finalize.yml: a finalize must never interleave with a
 # sync (both move the sync/* namespace and read origin/main). Queue, never
@@ -70,8 +78,16 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          SERIES: ${{ inputs.series }}
         run: |
           set -euo pipefail
+          # A dispatch naming a staged series is the repair of the open sync,
+          # not a new walk: it replaces that PR's candidate.
+          if [ -n "$SERIES" ]; then
+            echo "staged series $SERIES: proceeding over any open sync PR"
+            echo "proceed=true" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
           open="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open --label sync --json number --jq length)"
           if [ "$open" -gt 0 ]; then
             echo "an open sync PR exists; finalize or close it before the next walk"
@@ -95,6 +111,11 @@ jobs:
       # Swatinem/rust-cache only caches a workspace-relative target directory;
       # pointing cargo back into the workspace makes the cache real.
       CARGO_TARGET_DIR: ${{ github.workspace }}/codex-rs/target
+      # Same limits as ore-ci's test job, for the same build: no debug info
+      # (disk) and two jobs (memory). See that job for the measurements.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -145,8 +166,27 @@ jobs:
         env:
           TARGET_TAG: ${{ inputs.target_tag }}
           REASSEMBLE: ${{ inputs.reassemble && 'true' || 'false' }}
+          SERIES: ${{ inputs.series }}
+          BASE_OVERRIDE: ${{ inputs.base }}
         run: |
           set -euo pipefail
+          if [ -n "$SERIES" ]; then
+            if [ -z "$BASE_OVERRIDE" ] || [ -z "$TARGET_TAG" ]; then
+              echo "::error::series needs both base and target_tag"
+              exit 1
+            fi
+            git rev-parse --verify --quiet "refs/remotes/origin/$SERIES" >/dev/null \
+              || { echo "::error::no branch origin/$SERIES"; exit 1; }
+            echo "walking $BASE_OVERRIDE -> $TARGET_TAG from staged series $SERIES"
+            {
+              echo "base=$BASE_OVERRIDE"
+              echo "tag=$TARGET_TAG"
+              echo "reassemble_flag="
+              echo "series=refs/remotes/origin/$SERIES"
+            } >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "series=refs/remotes/origin/delta" >>"$GITHUB_OUTPUT"
           base=""
           # Same derivation as assemble.sh: main's manifest is authoritative,
           # delta's is a stale-ok placeholder for bootstrap.
@@ -183,10 +223,26 @@ jobs:
             echo "reassemble_flag=$reassemble_flag"
           } >>"$GITHUB_OUTPUT"
 
+      - name: Make room for the build
+        if: steps.target.outputs.tag != ''
+        run: |
+          set -euo pipefail
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          echo "after:"; df -h / | tail -1
+
       - name: Install build dependencies
         if: steps.target.outputs.tag != ''
         run: |
           set -euo pipefail
+          # As in ore-ci: nothing here comes from packages.microsoft.com.
+          for f in /etc/apt/sources.list.d/*; do
+            if grep -q packages.microsoft.com "$f" 2>/dev/null; then
+              echo "dropping apt source $f"; sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libcap-dev bubblewrap
@@ -270,6 +326,7 @@ jobs:
           TAG: ${{ steps.target.outputs.tag }}
           BASE: ${{ steps.target.outputs.base }}
           REASSEMBLE_FLAG: ${{ steps.target.outputs.reassemble_flag }}
+          SERIES_REF: ${{ steps.target.outputs.series }}
           CLAUDE_CODE_OAUTH_TOKEN: ${{ steps.op.outputs.CLAUDE_CODE_OAUTH_TOKEN }}
           # Declared here rather than in a repository variable so the agent that
           # may rewrite fork code is reviewable in the diff that introduces it.
@@ -295,7 +352,7 @@ jobs:
           fi
           rc=0
           fork/assemble.sh --tag "$TAG" --base "$BASE" \
-            --delta refs/remotes/origin/delta \
+            --delta "$SERIES_REF" \
             --worktree "$ASSEMBLY" ${REASSEMBLE_FLAG:+"$REASSEMBLE_FLAG"} \
             "${agent_flag[@]}" \
             2>&1 | tee "$RUNNER_TEMP/assemble.log" || rc=$?
@@ -552,9 +609,17 @@ jobs:
             --description "generated sync PR: approve to finalize" --color 1D76DB 2>/dev/null || true
           title="sync: $BASE -> $TAG"
           [ -z "$REASSEMBLE_FLAG" ] || title="reassemble: $TAG"
-          url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "sync/$TAG" \
-            --title "$title" --label sync --body-file "$body")"
-          echo "opened $url"
+          # A staged-series re-run replaces the candidate of a PR already open
+          # for this tag; update that PR rather than fail to open a second.
+          url="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "sync/$TAG" --state open --json url --jq '.[0].url // empty')"
+          if [ -n "$url" ]; then
+            gh pr edit "$url" --repo "$GITHUB_REPOSITORY" --body-file "$body" >/dev/null
+            echo "updated $url"
+          else
+            url="$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "sync/$TAG" \
+              --title "$title" --label sync --body-file "$body")"
+            echo "opened $url"
+          fi
           # Advisory labels the reports ask for (plan 2.4/2.5 conventions).
           extra=""
           grep -q 'UNCLASSIFIED' "$OUT_DIR/semantic-review.md" && extra="$extra needs-decision"
