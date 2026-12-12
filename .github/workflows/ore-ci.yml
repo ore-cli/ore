@@ -215,23 +215,19 @@ jobs:
     # the smaller `--tests` build on the same runner class.
     timeout-minutes: 150
     env:
-      # Debug info dominates link time and cache size across ~130 crates, and
-      # nothing in CI attaches a debugger. `line-tables-only` keeps the file and
-      # line in panic backtraces -- which is how a CI failure is actually read --
-      # and drops the variable and type DWARF that nothing here consumes.
+      # No debug info. Every test binary carries the line tables of everything
+      # it links, and there are hundreds of them: at rust-v0.161.0 the build
+      # took 76 GB of the ~108 GB "Make room for the build" leaves, and at
+      # rust-v0.177.0 it filled the disk -- the runner then cannot write its
+      # own log and is reported as "lost communication", logs and all.
+      # Upstream's test-archive job sets CARGO_PROFILE_CI_TEST_DEBUG=0 for the
+      # same reason. Nothing here sets RUST_BACKTRACE, so the line tables were
+      # never printed; a panic's own file:line does not need them.
       #
       # Set here rather than in [profile.test]: that is upstream's Cargo.toml,
       # and a CI-only build tweak has no business widening the fork's diff.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
-      # Two jobs, not the runner's four. At rust-v0.177.0, with four in flight,
-      # the 16 GB runner was lost on every shard that reached the build, with
-      # and without the swap below; the same build at rust-v0.161.0 passes.
-      # The test binaries that link static v8 are the large consumers: a
-      # local build of this workspace was OOM-killed until it allowed ~8 GB
-      # per job. Two jobs plus swap stays inside that; the timeout above has
-      # room for the slower build.
-      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -250,25 +246,6 @@ jobs:
                       /usr/local/share/boost /usr/share/swift || true
           sudo docker image prune -af >/dev/null 2>&1 || true
           echo "after:"; df -h / | tail -1
-
-      # rust-v0.177.0's workspace was the first whose test build this runner
-      # could not finish: all four shards were killed ("The runner has received
-      # a shutdown signal", exit 143) minutes into the link phase that follows
-      # the last `Compiling` line, with 108 GB of disk free, while clippy --
-      # which builds the same crates but links nothing -- passed. That is how
-      # running out of memory looks from outside a hosted runner. Swap on the
-      # disk the step above freed lets the concurrent v8-carrying links page
-      # instead of taking the machine down; the test step logs memory headroom
-      # once a minute, so a recurrence shows whether this was the cause.
-      - name: Add swap for the link phase
-        run: |
-          set -euo pipefail
-          free -h
-          sudo fallocate -l 16G /ore-swapfile
-          sudo chmod 600 /ore-swapfile
-          sudo mkswap /ore-swapfile >/dev/null
-          sudo swapon /ore-swapfile
-          free -h
 
       - name: Install test dependencies
         run: |
@@ -372,9 +349,11 @@ jobs:
               args+=(-E "not ($filter)")
             fi
           fi
-          # Memory headroom every 30s; see "Add swap for the link phase".
-          ( while sleep 30; do
-              free -m | awk '/^Mem:/ {m=$7} /^Swap:/ {s=$3} END {printf "memory: %sM available, %sM swap used\n", m, s}'
+          # Disk and memory headroom once a minute. A runner that fills its
+          # disk loses its log with it, so the last lines here are the record.
+          ( while sleep 60; do
+              printf 'headroom: disk %s free, ' "$(df -h / | awk 'NR == 2 {print $4}')"
+              free -m | awk '/^Mem:/ {m=$7} /^Swap:/ {s=$3} END {printf "memory %sM available, %sM swap used\n", m, s}'
             done ) &
           cargo nextest run "${args[@]}" || rc=$?
           echo "disk after the test run:"; df -h / | tail -1
