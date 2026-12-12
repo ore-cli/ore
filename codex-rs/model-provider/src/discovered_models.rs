@@ -1090,6 +1090,21 @@ impl ModelsManager for DiscoveringModelsManager {
         self.inner.ensure_initialized(http_client_factory)
     }
 
+    /// rust-v0.170.0's per-originator catalogs belong to `inner`: each is fetched
+    /// from the provider's own `model_catalog_url` under that originator's
+    /// header. The trait default answers `None` and refreshes nothing, which
+    /// silently swapped a desktop originator's catalog for this one.
+    fn refresh_originator_catalogs(
+        &self,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsManagerFuture<'_, ()> {
+        self.inner.refresh_originator_catalogs(http_client_factory)
+    }
+
+    fn for_originator(&self, originator: &str) -> Option<SharedModelsManager> {
+        self.inner.for_originator(originator)
+    }
+
     fn set_api_key_model_discovery_enabled(&self, enabled: bool) {
         self.discovery_enabled.store(enabled, Ordering::SeqCst);
         self.inner.set_api_key_model_discovery_enabled(enabled);
