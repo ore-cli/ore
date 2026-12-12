@@ -843,10 +843,25 @@ categories:
         `vendor/<target>/codex/codex`: install.sh reads that path unchanged and copies it out
         to `ore`. Rebranding any of those would make the fixture describe a bundle that does
         not exist.
+
+        `install_dir / "codex"` is the visible command a shell finds after sourcing the
+        profile the installer wrote, and `root / "bin" / "codex"` is an existing launcher on
+        PATH for the installer to classify; install.sh links and looks up `ore` for both.
       files: [scripts/install/test_install_sh.py]
       rust_literals_only: false
-      pattern: '(?P<lead>(?:install_bin|package_dir|current) / (?:"bin" / )?)"codex"'
+      pattern: '(?P<lead>(?:install_bin|install_dir|package_dir|current|root) / (?:"bin" / )?)"codex"'
       replace: '\g<lead>"ore"'
+
+    - name: installer-test-profile-lookup-is-ore
+      note: >
+        The other half of the profile test above: it sources the profile and runs
+        `command -v codex`, which finds nothing, because the installer put `ore` on PATH.
+      files: [scripts/install/test_install_sh.py]
+      rust_literals_only: false
+      pattern: "(?<=&& command -v )codex(?=')"
+      replace: '${bin}'
+      # since: rust-v0.171.0 -- the test does not exist at older bases.
+      optional: true
 
     - name: daemon-prepared-install-entrypoint-is-ore
       note: >
@@ -936,9 +951,12 @@ categories:
         `daemon / "releases" / release_name / "bin/codex"` for the managed one.
         install.sh installs both as ore, so the fixture reads files that do not
         exist; same entrypoint move as the component-shaped rule above.
+        The fake bundle's codex-package.json says `"entrypoint": "bin/codex"` too
+        (rust-v0.164.0+); release pruning reads it and leaves alone any release
+        whose entrypoint is not `bin/ore`, so no fixture release was ever pruned.
       files: [scripts/install/test_install_sh.py]
       rust_literals_only: false
-      pattern: '(?<=/ ")(?P<dir>install-bin|bin)/codex(?=")'
+      pattern: '(?:(?<=/ ")|(?<="entrypoint": "))(?P<dir>install-bin|bin)/codex(?=")'
       replace: '\g<dir>/${bin}'
 
     - name: install-sh-test-managed-bin-in-release-path
