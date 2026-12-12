@@ -55,9 +55,16 @@ jobs:
   probe:
     name: probe
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
+    # ore-ci's test-job build limits, so a probe of a large crate at
+    # rust-v0.177.0+ finishes instead of losing its runner: no debug info
+    # (disk) and two jobs (memory). See ore-ci.yml's test job.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       # Every input reaches the shell through env, never through ${{ }}
       # interpolation into a script body, and the tag is shape-checked against the
