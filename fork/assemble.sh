@@ -772,7 +772,12 @@ if [[ "$SKIP_HEAVY" -eq 0 ]]; then
     "$WORKTREE/fork/regen-in-container.sh" "$WORKTREE" "$regen_log" "$regen_filter" \
       || regen_rc=$?
   else
-  for regen_pkg in codex-tui codex-core codex-cli; do
+  regen_pkgs=(codex-tui codex-core codex-cli)
+  # rust-v0.162.0+: codex-exec-server-cli's help snapshot renders the same
+  # rebranded clap docs as codex-cli's ("this version of Ore"). Absent at
+  # older bases, where naming it would fail the build.
+  [[ -d "$WORKTREE/codex-rs/exec-server-cli" ]] && regen_pkgs+=(codex-exec-server-cli)
+  for regen_pkg in "${regen_pkgs[@]}"; do
     pkg_rc=0
     ( cd "$WORKTREE/codex-rs" && INSTA_UPDATE=always RUST_MIN_STACK=8388608 \
         cargo "+$TOOLCHAIN" nextest run -p "$regen_pkg" "${regen_args[@]}" ) \
