@@ -983,7 +983,11 @@ categories:
         the character before the C is the `n` of the escape. rust-v0.155.0's model-migration copy
         reached a user that way, so the escape counts as a boundary too.
       globs: ["codex-rs/**/*.rs", "codex-rs/**/*.js", "codex-rs/**/*.toml", "codex-rs/**/*.txt", "codex-cli/**/*.js", "codex-cli/**/*.json", "**/*.md", "scripts/**/*.py", "scripts/**/*.sh", "scripts/install/*"]
-      exclude: ["codex-rs/tui/src/pets/*", "codex-rs/cli/tests/login.rs"]
+      # mermaid_tests.rs: its fixture label "Codex reply" sizes a rendered box, and
+      # the stream/close/resize test records that render. Rebranded to "Ore reply"
+      # the box narrows, and the snapshot regen recorded an inconsistent frame
+      # (rust-v0.177.0 candidate 57c232707e); untouched, upstream's snapshot holds.
+      exclude: ["codex-rs/tui/src/pets/*", "codex-rs/cli/tests/login.rs", "codex-rs/tui/src/streaming/mermaid_tests.rs"]
       # `(?<!OpenAI\.)` and the artifact suffixes protect names that identify
       # OpenAI's DESKTOP APP, not this CLI: the MSIX identity OpenAI.Codex, the
       # Codex.dmg / Codex-latest-x64.dmg download URLs, and the Codex/Logs
@@ -1413,6 +1417,9 @@ allowlist:
     # (login/, workload-identity/), which the rebrand does not touch.
     - visible to the Codex process
     - in your Codex configuration
+    # tui mermaid_tests.rs fixture label, left as upstream wrote it so the
+    # recorded render stays upstream's; see ui-bare-product-name's exclude.
+    - Codex reply<br/>completed
     - client_name
 
 audit:
