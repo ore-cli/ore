@@ -235,6 +235,12 @@ jobs:
       # and a CI-only build tweak has no business widening the fork's diff.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # Two jobs, not the runner's four. With debug info off, disk held at
+      # rust-v0.177.0 (68 GB still free), but the shard linking the v8-carrying
+      # test binaries four at a time fell to 1.1 GB of memory available with
+      # the image's 3 GB of swap full, and was killed (exit 143) -- run
+      # 48924553391, test (4/4). At rust-v0.161.0 the low point was 10 GB.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
