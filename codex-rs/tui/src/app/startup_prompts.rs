@@ -101,9 +101,10 @@ pub(super) fn project_config_warning(config: &Config) -> Option<String> {
 }
 
 pub(super) fn emit_system_bwrap_warning(app_event_tx: &AppEventSender, config: &Config) {
-    let Some(message) =
-        codex_sandboxing::system_bwrap_warning(config.permissions.permission_profile())
-    else {
+    let Some(message) = codex_sandboxing::system_bwrap_warning(
+        &config.permissions.effective_permission_profile(),
+        &config.cwd,
+    ) else {
         return;
     };
 
@@ -217,6 +218,7 @@ pub(super) fn target_preset_for_upgrade<'a>(
 
 pub(super) fn apply_accepted_model_migration(
     config: &mut Config,
+    launch_choices: &mut crate::app_server_session::StartupLaunchChoices,
     app_event_tx: &AppEventSender,
     from_model: String,
     target_model: String,
@@ -227,6 +229,9 @@ pub(super) fn apply_accepted_model_migration(
         to_model: target_model.clone(),
     });
 
+    launch_choices.accepted_model_migration = true;
+    launch_choices.model = Some(target_model.clone());
+    launch_choices.effort = Some(serde_json::json!(target_default_effort));
     config.model = Some(target_model.clone());
     config.model_reasoning_effort = Some(target_default_effort.clone());
     app_event_tx.send(AppEvent::UpdateModel(target_model.clone()));
@@ -310,6 +315,7 @@ pub(super) async fn handle_model_migration_prompt_if_needed(
     tui: &mut tui::Tui,
     config: &mut Config,
     local_settings: &crate::local_settings::LocalSettings,
+    launch_choices: &mut crate::app_server_session::StartupLaunchChoices,
     model: &str,
     app_event_tx: &AppEventSender,
     available_models: &[ModelPreset],
@@ -367,6 +373,7 @@ pub(super) async fn handle_model_migration_prompt_if_needed(
             ModelMigrationOutcome::Accepted => {
                 apply_accepted_model_migration(
                     config,
+                    launch_choices,
                     app_event_tx,
                     model.to_string(),
                     target_model.clone(),
@@ -380,14 +387,7 @@ pub(super) async fn handle_model_migration_prompt_if_needed(
                 });
             }
             ModelMigrationOutcome::Exit => {
-                return Ok(Some(AppExitInfo {
-                    token_usage: TokenUsage::default(),
-                    thread_id: None,
-                    resume_hint: None,
-                    disconnect_info: None,
-                    update_action: None,
-                    exit_reason: ExitReason::UserRequested,
-                }));
+                return Ok(Some(AppExitInfo::default()));
             }
         }
     }
@@ -482,21 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn skill_load_warning_state_suppresses_repeated_active_errors() {
-        let mut state = SkillLoadWarningState::default();
-        let error = skill_error("/repo/.codex/skills/abc/SKILL.md", "invalid description");
-
-        assert_eq!(
-            state.newly_active_errors(std::slice::from_ref(&error)),
-            vec![error.clone()]
-        );
-        assert_eq!(
-            state.newly_active_errors(std::slice::from_ref(&error)),
-            Vec::<SkillErrorInfo>::new()
-        );
-    }
-
-    #[test]
     fn skill_load_warning_state_reemits_after_error_clears() {
         let mut state = SkillLoadWarningState::default();
         let error = skill_error("/repo/.codex/skills/abc/SKILL.md", "invalid description");
@@ -529,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_load_warning_state_clear_allows_active_error_again() {
+    fn skill_load_warnings_suppress_repeats_until_cleared() {
         let mut state = SkillLoadWarningState::default();
         let error = skill_error("/repo/.codex/skills/abc/SKILL.md", "invalid description");
 

@@ -3,6 +3,7 @@ use crate::LoadableToolSpec;
 use crate::ResponsesApiNamespace;
 use crate::ResponsesApiNamespaceTool;
 use crate::ResponsesApiTool;
+use crate::ToolName;
 use crate::ToolSearchSourceInfo;
 use crate::ToolSpec;
 use crate::default_namespace_description;
@@ -16,6 +17,27 @@ pub struct ToolSearchEntry {
 }
 
 impl ToolSearchEntry {
+    /// Iterate candidate identities without materializing their tool schemas.
+    pub fn tool_names(&self) -> impl Iterator<Item = ToolName> + '_ {
+        let (namespace, name, tools): (&str, Option<&str>, &[ResponsesApiNamespaceTool]) =
+            match self.spec.as_ref() {
+                ToolSpec::Function(tool) => (DEFAULT_FUNCTION_NAMESPACE, Some(&tool.name), &[]),
+                ToolSpec::Freeform(tool) => (DEFAULT_FUNCTION_NAMESPACE, Some(&tool.name), &[]),
+                ToolSpec::Namespace(namespace) => {
+                    (&namespace.name, None, namespace.tools.as_slice())
+                }
+                ToolSpec::ToolSearch { .. } | ToolSpec::WebSearch { .. } => {
+                    unreachable!("search entries contain only loadable tools");
+                }
+            };
+        name.into_iter()
+            .chain(tools.iter().map(|tool| match tool {
+                ResponsesApiNamespaceTool::Function(tool) => tool.name.as_str(),
+                ResponsesApiNamespaceTool::Custom(tool) => tool.name.as_str(),
+            }))
+            .map(move |name| ToolName::namespaced(namespace, name))
+    }
+
     /// Materialize only selected results; output schemas remain shared until discarded.
     pub fn to_loadable_spec(&self) -> LoadableToolSpec {
         let Some(output) = normalize_search_spec(self.spec.as_ref().clone()) else {
@@ -74,7 +96,7 @@ impl ToolSearchInfo {
 }
 
 fn normalize_search_spec(spec: ToolSpec) -> Option<LoadableToolSpec> {
-    let mut namespace = match spec {
+    let namespace = match spec {
         ToolSpec::Function(tool) => ResponsesApiNamespace {
             name: DEFAULT_FUNCTION_NAMESPACE.to_string(),
             description: default_namespace_description(DEFAULT_FUNCTION_NAMESPACE),
@@ -91,6 +113,10 @@ fn normalize_search_spec(spec: ToolSpec) -> Option<LoadableToolSpec> {
         }
     };
 
+    Some(LoadableToolSpec::Namespace(deferred_namespace(namespace)))
+}
+
+pub fn deferred_namespace(mut namespace: ResponsesApiNamespace) -> ResponsesApiNamespace {
     if namespace.description.trim().is_empty() {
         namespace.description = default_namespace_description(&namespace.name);
     }
@@ -106,7 +132,7 @@ fn normalize_search_spec(spec: ToolSpec) -> Option<LoadableToolSpec> {
             }
         }
     }
-    Some(LoadableToolSpec::Namespace(namespace))
+    namespace
 }
 
 fn default_tool_search_text(spec: &ToolSpec) -> String {
@@ -155,9 +181,9 @@ fn append_function_search_text(tool: &ResponsesApiTool, parts: &mut Vec<String>)
 
 fn append_schema_search_text(schema: &JsonSchema, parts: &mut Vec<String>) {
     if let Some(description) = &schema.description {
-        push_search_part(parts, description.clone());
+        push_search_part(parts, description.to_string());
     }
-    if let Some(properties) = &schema.properties {
+    if let Some(properties) = schema.properties.as_deref() {
         for (name, schema) in properties {
             push_search_part(parts, name.clone());
             append_schema_search_text(schema, parts);

@@ -9,6 +9,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use codex_config::McpEmaTokenEndpointAuthMethod;
 use codex_config::McpServerOAuthConfig;
 use codex_exec_server::HttpClient;
 use codex_otel::auth_storage::AuthStorageOriginator;
@@ -32,6 +33,7 @@ use crate::enterprise_oauth_login::enterprise_callback_settings;
 use crate::enterprise_oauth_login::resolve_enterprise_authorization_manager;
 use crate::http_client_adapter::StreamableHttpRedirectMode;
 use crate::oauth::compute_expires_at_millis;
+use crate::oauth::ensure_oauth_storage_enabled;
 use crate::oauth::validate_authorization_server_endpoints;
 use crate::oauth_callback::McpOAuthCallbackMode;
 use crate::oauth_callback::append_callback_id_to_redirect_uri;
@@ -559,6 +561,8 @@ impl OauthLoginFlow {
     ) -> Result<Self> {
         const DEFAULT_OAUTH_TIMEOUT_SECS: i64 = 300;
 
+        ensure_oauth_storage_enabled(store_mode)?;
+
         let credentials = OAuthClientCredentials::resolve(oauth_config)?;
         let oauth_client_id = credentials.client_id.as_deref();
         let callback_port = resolve_callback_port(callback_port)?;
@@ -609,8 +613,17 @@ impl OauthLoginFlow {
             )?);
         let registered_authorization = if oauth_client_id.is_some() {
             Some(
-                resolve_authorization_manager(server_url, Arc::clone(&oauth_http_client), purpose)
-                    .await?,
+                resolve_authorization_manager(
+                    server_url,
+                    Arc::clone(&oauth_http_client),
+                    purpose,
+                    credentials
+                        .client_secret
+                        .as_ref()
+                        .map(|secret| secret.secret().as_str()),
+                    oauth_config.and_then(|config| config.token_endpoint_auth_method),
+                )
+                .await?,
             )
         } else {
             None
@@ -878,9 +891,17 @@ async fn resolve_authorization_manager(
     server_url: &str,
     http_client: Arc<dyn OAuthHttpClient>,
     purpose: OAuthLoginPurpose,
+    client_secret: Option<&str>,
+    token_endpoint_auth_method: Option<McpEmaTokenEndpointAuthMethod>,
 ) -> Result<(AuthorizationManager, AuthorizationMetadata)> {
     if matches!(purpose, OAuthLoginPurpose::EnterpriseIdp) {
-        return resolve_enterprise_authorization_manager(server_url, http_client).await;
+        return resolve_enterprise_authorization_manager(
+            server_url,
+            http_client,
+            client_secret,
+            token_endpoint_auth_method,
+        )
+        .await;
     }
     let mut auth_manager =
         AuthorizationManager::new_with_oauth_http_client(server_url, http_client).await?;
@@ -1195,6 +1216,8 @@ mod tests {
                     &format!("{base_url}/mcp"),
                 )),
                 OAuthLoginPurpose::Mcp,
+                /*client_secret*/ None,
+                /*token_endpoint_auth_method*/ None,
             )
             .await
             .expect("resolve pre-registered OAuth metadata");
@@ -1305,6 +1328,8 @@ mod tests {
                     &format!("{issuer}/mcp"),
                 )),
                 OAuthLoginPurpose::Mcp,
+                /*client_secret*/ None,
+                /*token_endpoint_auth_method*/ None,
             )
             .await
             .expect("resolve issuer-aware authorization metadata");
@@ -1360,6 +1385,36 @@ mod tests {
             }
             server.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_oauth_store_rejects_login_before_binding_callback() -> anyhow::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let http_client = Arc::new(RecordingHttpClient::default());
+        let error = perform_oauth_login(
+            "configured-client",
+            "http://127.0.0.1:1/mcp",
+            OAuthCredentialsStoreMode::Disabled,
+            AuthKeyringBackendKind::default(),
+            /*http_headers*/ None,
+            /*env_http_headers*/ None,
+            &[],
+            /*oauth_config*/ None,
+            McpOAuthClientRegistration::Auto,
+            /*oauth_resource*/ None,
+            Some(listener.local_addr()?.port()),
+            /*callback_url*/ None,
+            /*global_callback_url*/ None,
+            http_client.clone(),
+        )
+        .await
+        .expect_err("local login should be disabled");
+        assert_eq!(
+            error.to_string(),
+            "local MCP OAuth credential storage is disabled by `mcp_oauth_credentials_store`"
+        );
+        assert_eq!(http_client.requests.load(Ordering::SeqCst), 0);
+        Ok(())
     }
 
     #[tokio::test]

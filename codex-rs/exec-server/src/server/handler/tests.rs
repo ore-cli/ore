@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use codex_exec_server_protocol::RequestId;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_path_uri::PathUri;
@@ -12,6 +13,7 @@ use uuid::Uuid;
 use super::ExecServerHandler;
 use crate::ExecServerRuntimeOptions;
 use crate::ProcessId;
+use crate::discover_v2::capability_manager::CapabilityManager;
 use crate::protocol::ExecParams;
 use crate::protocol::InitializeParams;
 use crate::protocol::ReadParams;
@@ -94,6 +96,7 @@ async fn initialized_handler() -> Arc<ExecServerHandler> {
     let registry = SessionRegistry::new(crate::ExecServerTelemetry::default());
     let handler = Arc::new(ExecServerHandler::new(
         registry,
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(outgoing_tx),
         test_runtime_paths(),
         test_http_client_factory(),
@@ -149,11 +152,16 @@ async fn terminate_reports_false_after_process_exit() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         let response = handler
-            .terminate(TerminateParams {
-                process_id: ProcessId::from("proc-1"),
-            })
+            .terminate(
+                RequestId::Integer(1),
+                TerminateParams {
+                    process_id: ProcessId::from("proc-1"),
+                    graceful: false,
+                },
+            )
             .await
-            .expect("terminate response");
+            .expect("terminate response")
+            .expect("immediate response");
         if response == (TerminateResponse { running: false }) {
             break;
         }
@@ -173,6 +181,7 @@ async fn long_poll_read_fails_after_session_resume() {
     let registry = SessionRegistry::new(crate::ExecServerTelemetry::default());
     let first_handler = Arc::new(ExecServerHandler::new(
         Arc::clone(&registry),
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(first_tx),
         test_runtime_paths(),
         test_http_client_factory(),
@@ -217,6 +226,7 @@ async fn long_poll_read_fails_after_session_resume() {
     let (second_tx, _second_rx) = mpsc::channel(16);
     let second_handler = Arc::new(ExecServerHandler::new(
         registry,
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(second_tx),
         test_runtime_paths(),
         test_http_client_factory(),
@@ -246,11 +256,12 @@ async fn long_poll_read_fails_after_session_resume() {
 }
 
 #[tokio::test]
-async fn active_session_resume_is_rejected() {
+async fn active_session_resume_is_rejected_until_previous_owner_detaches() {
     let (first_tx, _first_rx) = mpsc::channel(16);
     let registry = SessionRegistry::new(crate::ExecServerTelemetry::default());
     let first_handler = Arc::new(ExecServerHandler::new(
         Arc::clone(&registry),
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(first_tx),
         test_runtime_paths(),
         test_http_client_factory(),
@@ -266,6 +277,7 @@ async fn active_session_resume_is_rejected() {
     let (second_tx, _second_rx) = mpsc::channel(16);
     let second_handler = Arc::new(ExecServerHandler::new(
         registry,
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(second_tx),
         test_runtime_paths(),
         test_http_client_factory(),
@@ -288,6 +300,15 @@ async fn active_session_resume_is_rejected() {
     );
 
     first_handler.shutdown().await;
+    let resumed = second_handler
+        .initialize(InitializeParams {
+            client_name: "exec-server-test".to_string(),
+            resume_session_id: Some(initialize_response.session_id.clone()),
+        })
+        .await
+        .expect("the rejected connection can resume after detachment");
+    assert_eq!(resumed.session_id, initialize_response.session_id);
+    second_handler.shutdown().await;
 }
 
 #[tokio::test]
@@ -295,6 +316,7 @@ async fn output_and_exit_are_retained_after_notification_receiver_closes() {
     let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
     let handler = Arc::new(ExecServerHandler::new(
         SessionRegistry::new(crate::ExecServerTelemetry::default()),
+        CapabilityManager::new(crate::LocalFileSystem::default()),
         RpcNotificationSender::new(outgoing_tx),
         test_runtime_paths(),
         test_http_client_factory(),

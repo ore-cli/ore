@@ -48,6 +48,13 @@ FORBIDDEN_NEW = (
     "launchdarkly",
 )
 
+# Workspace crates whose name trips the net but that ship no SDK. Each must say
+# what it is; the SDK it would otherwise pull in is still caught by name.
+#   codex-statsig  ore replaces upstream's Statsig client (rust-v0.174.0+) with
+#                  an inert stub of the same API (series:statsig-inert-stub);
+#                  oai-statsig-rust-client must stay absent.
+STUB_EXEMPT = frozenset({"codex-statsig"})
+
 
 def load_lock_names(lock_path: Path) -> set[str]:
     with open(lock_path, "rb") as fh:
@@ -104,7 +111,9 @@ def main(argv: list[str] | None = None) -> int:
 
     failed = False
 
-    forbidden_hits = sorted(n for n in names if any(f in n for f in FORBIDDEN_NEW))
+    forbidden_hits = sorted(
+        n for n in names if n not in STUB_EXEMPT and any(f in n for f in FORBIDDEN_NEW)
+    )
     if forbidden_hits:
         failed = True
         for n in forbidden_hits:

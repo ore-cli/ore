@@ -20,6 +20,7 @@ use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::SessionSource;
+use codex_thread_context_ids_test_support::thread_context_ids;
 use core_test_support::TestCodexResponsesRequestKind;
 use core_test_support::load_default_config_for_test;
 use core_test_support::responses_metadata;
@@ -60,8 +61,13 @@ fn anthropic_provider(server: &MockServer) -> ModelProviderInfo {
         stream_idle_timeout_ms: Some(5_000),
         websocket_connect_timeout_ms: None,
         requires_openai_auth: false,
+        usage_url: None,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        capabilities: None,
+        project_id: None,
+        location: None,
+        credential_file: None,
     }
 }
 
@@ -108,12 +114,15 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
     // The ambient ChatGPT-style credential is deliberately present: the
     // assertions below prove it never reaches the third-party provider.
     let client = ModelClient::new(
-        Some(AuthManager::from_auth_for_testing(CodexAuth::from_api_key(
-            "openai-api-key-that-must-not-leak",
-        ))),
+        codex_model_provider::create_model_provider(
+            provider,
+            Some(AuthManager::from_auth_for_testing(CodexAuth::from_api_key(
+                "openai-api-key-that-must-not-leak",
+            ))),
+        ),
         AgentIdentityAuthPolicy::JwtOnly,
         thread_id,
-        provider,
+        thread_context_ids(),
         SessionSource::Exec,
         "test_originator".to_string(),
         config.model_verbosity,
@@ -126,6 +135,7 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
         config
             .features
             .enabled(Feature::ConcurrentReasoningSummaries),
+        /*output_token_replay_enabled*/ false,
         /*attestation_provider*/ None,
         config.http_client_factory(),
         config.workspace_routing_context(),
@@ -153,11 +163,13 @@ async fn run_anthropic_turn(sse_body: &'static str) -> (Vec<ResponseEvent>, wire
         }],
         phase: None,
         internal_chat_message_metadata_passthrough: None,
+        encrypted_content: None,
+        status: None,
     });
 
     let mut stream = client_session
         .stream(
-            &prompt,
+            &std::sync::Arc::new(prompt),
             &model_info,
             &session_telemetry,
             effort,

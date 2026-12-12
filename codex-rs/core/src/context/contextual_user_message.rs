@@ -3,7 +3,6 @@ use codex_protocol::items::parse_hook_prompt_fragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 
-use super::AdditionalContextUserFragment;
 use super::AgentMessageBoardNotification;
 use super::ContextualUserFragment;
 use super::GuardianRetainedInstructions;
@@ -14,15 +13,18 @@ use super::LegacyUnifiedExecProcessLimitWarning;
 use super::RecommendedPluginsInstructions;
 use super::SubagentNotification;
 use super::TurnAborted;
+use super::UnsupportedMedia;
 use super::UserGoalUpdate;
 use super::UserInstructions;
 use super::UserShellCommand;
+use super::world_state::AdditionalContextState;
 use super::world_state::EnvironmentsState;
+use crate::image_preparation::ImagePreparationError;
 
 const CONTEXTUAL_USER_FRAGMENT_MATCHERS: &[fn(&str) -> bool] = &[
     UserInstructions::matches_text,
     EnvironmentsState::matches_text,
-    AdditionalContextUserFragment::matches_text,
+    AdditionalContextState::matches_user_text,
     AgentMessageBoardNotification::matches_text,
     codex_skills_extension::is_skill_prompt_fragment,
     UserShellCommand::matches_text,
@@ -73,9 +75,9 @@ pub(crate) fn is_user_authorization_message(item: &ResponseItem) -> bool {
                                 kind.0.as_str(),
                                 "" | "unknown"
                                     // Media preparation can replace real user input.
-                                    | "images.preparation_error"
-                                    | "images.unsupported"
-                                    | "audio.unsupported"
+                                    | ImagePreparationError::KIND
+                                    | UnsupportedMedia::IMAGE_KIND
+                                    | UnsupportedMedia::AUDIO_KIND
                             )
                     })
             })

@@ -19,9 +19,11 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
+use codex_protocol::request_permissions::RequestPermissionsEvent;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
@@ -33,7 +35,7 @@ use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::skip_if_sandbox;
 use core_test_support::test_codex::TestCodex;
-use core_test_support::test_codex::local_selections;
+use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
@@ -145,7 +147,7 @@ async fn submit_turn(
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(local_selections(test.config.cwd.clone())),
+                environments: Some(local_requests(test.config.cwd.clone())),
                 approval_policy: Some(approval_policy),
                 approvals_reviewer,
                 sandbox_policy: Some(sandbox_policy),
@@ -175,7 +177,7 @@ async fn wait_for_completion(test: &TestCodex) {
 async fn expect_request_permissions_event(
     test: &TestCodex,
     expected_call_id: &str,
-) -> RequestPermissionProfile {
+) -> RequestPermissionsEvent {
     let event = wait_for_event(&test.codex, |event| {
         matches!(
             event,
@@ -187,7 +189,7 @@ async fn expect_request_permissions_event(
     match event {
         EventMsg::RequestPermissions(request) => {
             assert_eq!(request.call_id, expected_call_id);
-            request.permissions
+            request
         }
         EventMsg::TurnComplete(_) => panic!("expected request_permissions before completion"),
         other => panic!("unexpected event: {other:?}"),
@@ -268,20 +270,20 @@ async fn approved_folder_write_request_permissions_unblocks_later_exec_without_s
     )
     .await?;
 
-    let granted_permissions = expect_request_permissions_event(&test, "permissions-call").await;
+    let request = expect_request_permissions_event(&test, "permissions-call").await;
     assert_eq!(
-        granted_permissions,
+        request.permissions,
         normalized_requested_permissions.clone()
     );
     test.codex
-        .submit(Op::RequestPermissionsResponse {
-            id: "permissions-call".to_string(),
-            response: RequestPermissionsResponse {
+        .answer_permissions(
+            &request,
+            RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
                 scope: PermissionGrantScope::Turn,
                 strict_auto_review: false,
             },
-        })
+        )
         .await?;
 
     let completion_event = wait_for_event(&test.codex, |event| {
@@ -427,20 +429,20 @@ async fn apply_patch_after_request_permissions(strict_auto_review: bool) -> Resu
     )
     .await?;
 
-    let granted_permissions = expect_request_permissions_event(&test, "permissions-call").await;
+    let request = expect_request_permissions_event(&test, "permissions-call").await;
     assert_eq!(
-        granted_permissions,
+        request.permissions,
         normalized_requested_permissions.clone()
     );
     test.codex
-        .submit(Op::RequestPermissionsResponse {
-            id: "permissions-call".to_string(),
-            response: RequestPermissionsResponse {
+        .answer_permissions(
+            &request,
+            RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
                 scope: PermissionGrantScope::Turn,
                 strict_auto_review,
             },
-        })
+        )
         .await?;
 
     if strict_auto_review {

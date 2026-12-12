@@ -44,15 +44,18 @@ use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_approval_presets::ApprovalPreset;
+use codex_utils_path_uri::PathUri;
 use strum_macros::IntoStaticStr;
 use uuid::Uuid;
 
 use crate::app_command::AppCommand;
 use crate::app_server_session::AppServerStartedThread;
+use crate::backend_id::BackendId;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::StatusLineItem;
 use crate::bottom_pane::TerminalTitleItem;
 use crate::chatwidget::AstraModelPickerAction;
+use crate::chatwidget::ConfiguredPetLoadGeneration;
 use crate::chatwidget::ConnectorScopeGeneration;
 use crate::chatwidget::ThreadUsageOutcome;
 use crate::chatwidget::UserMessage;
@@ -67,6 +70,12 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_realtime_webrtc::StartedRealtimeWebrtcSession;
 
 use crate::history_cell::HistoryCell;
+
+#[derive(Debug)]
+pub(crate) struct RealtimeWebrtcStartupFailure {
+    pub message: String,
+    pub cause: codex_realtime_webrtc::ConnectionError,
+}
 
 /// Global voice controls always apply to the one call's owner.
 #[derive(Clone, Copy, Debug)]
@@ -163,7 +172,11 @@ pub(crate) enum HistoryLookupResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConsolidationScrollbackReflow {
+    /// Passive recovery must leave already printed terminal history intact.
+    Preserve,
     IfResizeReflowRan,
+    /// Keep the streamed rows only if they match the finished answer at the current width.
+    VerifyTableRows,
     Required,
 }
 
@@ -219,7 +232,7 @@ pub(crate) enum RateLimitRefreshOrigin {
     StartupPrefetch { reset_hint_request_id: u64 },
     /// User-initiated via `/status`; the `request_id` correlates with the
     /// status card that should be updated when the fetch completes.
-    StatusCommand { request_id: u64 },
+    StatusCommand { request_id: Uuid },
     /// User reopened `/usage` while the cached reset-credit count was zero.
     UsageMenu { request_id: u64 },
     /// User opened the reset-credit picker.
@@ -239,17 +252,19 @@ pub(crate) enum KeymapEditIntent {
     ReplaceOne { old_key: String },
 }
 
-/// Number of key strokes recorded by one `/keymap` capture.
+/// Kind of shortcut recorded by one `/keymap` capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeymapCaptureMode {
     SingleKey,
     Chord,
+    LeaderChord,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TranscriptExportDestination {
     Clipboard,
     File(PathBuf),
+    ReplaceFile(crate::app::ExportConflict),
 }
 
 /// Deliver a generated title to its originating automatic rename or editable prompt.
@@ -269,22 +284,74 @@ pub(crate) enum RecapTrigger {
 }
 
 #[derive(Debug)]
+pub(crate) enum SavedSideChatData {
+    Choices(Vec<crate::app_server_session::SideChat>),
+    LatestPrompts(std::collections::HashMap<ThreadId, String>),
+}
+
+#[derive(Debug)]
 pub(crate) struct AgentsOverviewThreadRefresh {
-    pub(crate) threads: std::collections::HashMap<ThreadId, Option<Thread>>,
+    pub(crate) cleared_unread: Vec<ThreadId>,
+    pub(crate) threads: std::collections::HashMap<ThreadId, Option<(Thread, bool, Option<String>)>>,
     pub(crate) last_messages: std::collections::HashMap<ThreadId, String>,
     pub(crate) recent_seed_complete: bool,
     pub(crate) discovery: Option<crate::app::agents_overview_discovery::AgentsOverviewDiscovery>,
+    pub(crate) pinned_thread_ids: Option<Option<Vec<ThreadId>>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct AgentPickerThreadRefresh {
+    pub(crate) threads: Vec<Thread>,
+    pub(crate) archived_threads:
+        std::collections::HashMap<ThreadId, crate::multi_agents::AgentMetadata>,
+}
+
+pub(crate) struct OriginRequestHandle(pub(crate) codex_app_server_client::AppServerRequestHandle);
+
+impl std::fmt::Debug for OriginRequestHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OriginRequestHandle")
+    }
 }
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, IntoStaticStr)]
 pub(crate) enum AppEvent {
+    ThreadViewEvent {
+        view_id: crate::backend_id::ThreadViewId,
+        event: Box<AppEvent>,
+    },
+    ThreadInterruptFailed(Arc<crate::app::ThreadInterruptFailure>),
+    BackendCompletion {
+        backend_id: BackendId,
+        generation: Uuid,
+        event: Box<AppEvent>,
+    },
+    StatuslineRead(crate::chatwidget::StatuslineReadEvent),
+    Dot(crate::dot::Event),
+    AccountEmailLoaded {
+        request_id: uuid::Uuid,
+        email: Option<String>,
+        workspace: Option<String>,
+        plan_type: codex_protocol::account::PlanType,
+    },
     SecuritySetupLoaded {
         request_id: uuid::Uuid,
         identity: crate::security_setup::Identity,
         notice: crate::security_setup::Notice,
     },
     OpenDaemonMenu,
+    RemoteControl(crate::app::remote_control::Action),
+    RemoteControlForBackend {
+        backend_id: crate::backend_id::BackendId,
+        action: crate::app::remote_control::Action,
+    },
+    RemoteControlFinished {
+        backend_id: crate::backend_id::BackendId,
+        result: crate::app::remote_control::Outcome,
+    },
+    ConfirmDaemonRestart,
+    RunDaemonRestart,
     ConfirmDaemonUpdate(crate::update_action::DaemonUpdateSource),
     RunDaemonUpdate(crate::update_action::DaemonUpdateSource),
     ReviewMisalignment(Arc<crate::chatwidget::MisalignmentReview>),
@@ -293,21 +360,46 @@ pub(crate) enum AppEvent {
     /// Open the live command center for recent and locally retained root sessions.
     OpenAgentsOverview,
     ShowMoreAgentsOverview,
+    SearchAgentsOverview(Uuid, usize),
+    AgentsOverviewSearchPage {
+        id: Uuid,
+        backend_id: crate::backend_id::BackendId,
+        rows: Vec<(Thread, bool)>,
+        cursor: crate::app::agents_overview_discovery::HistoryCursor,
+        ok: bool,
+    },
+    RefreshViewedThread {
+        backend_id: crate::backend_id::BackendId,
+        thread_id: ThreadId,
+        revision: String,
+    },
     /// Create an empty thread from the command center.
     NewAgentsOverviewSession {
-        cwd: Option<AbsolutePathBuf>,
+        backend_id: Option<crate::backend_id::BackendId>,
+        cwd: Option<PathBuf>,
     },
-    /// Update the daemon-wide overview after a background thread listing finishes.
+    AgentsOverviewGroupsUpdated,
+    /// Update the agents overview after a background thread listing finishes.
     AgentsOverviewThreadsLoaded {
         request_id: Uuid,
         result: Result<AgentsOverviewThreadRefresh, String>,
+    },
+    /// Open a linked conversation in its owning session tree.
+    OpenThreadLink {
+        thread_id: ThreadId,
     },
     /// Switch to a root session selected from the shared dashboard.
     SelectAgentsOverviewThread {
         thread_id: ThreadId,
     },
+    /// Refresh the resumed task's agent list after its transcript replay reaches the screen.
+    BackfillResumedSubagents {
+        thread_id: ThreadId,
+        backend_id: crate::backend_id::BackendId,
+    },
     /// Create an empty session in a worktree from the selected project's default branch.
     NewAgentsOverviewWorktree {
+        backend_id: Option<crate::backend_id::BackendId>,
         cwd: Option<AbsolutePathBuf>,
     },
     AgentsOverviewWorktreeCreated(Result<crate::app::PendingWorktree, String>),
@@ -324,6 +416,19 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         name: String,
     },
+    /// Move a task into or out of the shared pinned section.
+    ToggleAgentsOverviewPin {
+        thread_id: ThreadId,
+        pinned: bool,
+    },
+    /// Finish moving a task into or out of the shared pinned section.
+    AgentsOverviewPinToggled {
+        backend_id: BackendId,
+        request_id: Uuid,
+        thread_id: ThreadId,
+        pinned: bool,
+        result: Result<(), String>,
+    },
     /// Generate an editable title suggestion for the active rename prompt.
     SuggestThreadName {
         thread_id: ThreadId,
@@ -331,18 +436,23 @@ pub(crate) enum AppEvent {
     },
     /// Register a hidden title-generation thread started in the background.
     ThreadTitleStarted {
+        backend_id: BackendId,
+        origin: OriginRequestHandle,
         cancellation: CancellationToken,
         thread_id: ThreadId,
         destination: ThreadTitleDestination,
         prompt: String,
+        expected_name: Option<String>,
+        fallback_title: Option<String>,
         effort: Option<ReasoningEffort>,
         result: Result<String, String>,
     },
-    /// Route a hidden title request to its automatic rename or editable prompt.
+    /// Finish title generation and deliver an editable suggestion when requested.
     GeneratedThreadTitle {
+        backend_id: BackendId,
         cancellation: CancellationToken,
         thread_id: ThreadId,
-        temporary_thread_id: ThreadId,
+        temporary_thread_id: Option<ThreadId>,
         destination: ThreadTitleDestination,
         result: Result<String, String>,
     },
@@ -364,29 +474,97 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         action: AgentsOverviewAction,
     },
-    /// Start the shared app-server daemon without moving the current embedded session.
-    #[cfg(any(unix, windows))]
-    StartAgentsDaemon,
-    /// Report whether starting the shared app-server daemon succeeded.
-    #[cfg(any(unix, windows))]
-    AgentsDaemonStarted {
-        result: Result<(), String>,
-    },
     /// Open the agent picker for switching active threads.
     OpenAgentPicker,
+    /// Discover saved subagents on the owning backend after attaching a primary thread.
+    DiscoverSidebarAgents(ThreadId),
     /// Merge a completed root-scoped agent-picker refresh without blocking terminal input.
     AgentPickerThreadsLoaded {
         primary_thread_id: ThreadId,
         request_id: Uuid,
-        result: Result<Vec<Thread>, String>,
+        result: Result<AgentPickerThreadRefresh, String>,
     },
     /// Switch the active thread to the selected agent.
     SelectAgentThread(ThreadId),
 
-    /// Fork the current thread into a transient side conversation.
+    /// Open a side conversation for the current thread.
     StartSide {
         parent_thread_id: ThreadId,
         user_message: Option<UserMessage>,
+        mode: SideStartMode,
+    },
+
+    SideCreated {
+        backend_id: crate::backend_id::BackendId,
+        parent: ThreadId,
+        request: uuid::Uuid,
+        result: Result<Box<crate::app_server_session::SidebarFork>, String>,
+    },
+
+    SideChatRemovalFinished {
+        backend_id: crate::backend_id::BackendId,
+        target: ThreadId,
+        request: uuid::Uuid,
+        action: SideChatRemoval,
+        result: Result<(), String>,
+    },
+    SideChatArchived {
+        backend_id: crate::backend_id::BackendId,
+        target: ThreadId,
+    },
+
+    SavedChatPrepared {
+        target: crate::app::sidebar_loading::Target,
+        request: uuid::Uuid,
+        result: Box<crate::app::thread_attachment::Prepared>,
+    },
+    SavedChatReleased {
+        target: crate::app::sidebar_loading::Target,
+        request: uuid::Uuid,
+    },
+    StartQueuedSavedChat,
+    OpenSidebarAgent {
+        backend: crate::backend_id::BackendId,
+        source: ThreadId,
+        agent: ThreadId,
+    },
+    OpenSidebarDocument {
+        backend_id: crate::backend_id::BackendId,
+        source: ThreadId,
+        link: crate::markdown_render::FileLink,
+    },
+    OpenModelSidebarDocument {
+        backend: crate::backend_id::BackendId,
+        thread_id: ThreadId,
+        document: crate::open_in_codex::DocumentRequest,
+    },
+    SidebarDocumentResolved {
+        backend_id: crate::backend_id::BackendId,
+        parent: ThreadId,
+        source: ThreadId,
+        request: uuid::Uuid,
+        original_path: codex_app_server_client::AppServerPath,
+        path: std::result::Result<codex_utils_path_uri::PathUri, String>,
+        location: Option<crate::markdown_render::SourceLocation>,
+    },
+    SidebarDocumentLoaded {
+        backend_id: crate::backend_id::BackendId,
+        parent: ThreadId,
+        tab: uuid::Uuid,
+        request: uuid::Uuid,
+        result: color_eyre::Result<crate::sidebar_image::DocumentContent>,
+    },
+    SidebarFilesLoaded {
+        backend_id: crate::backend_id::BackendId,
+        parent: ThreadId,
+        request: uuid::Uuid,
+        page: Option<codex_app_server_protocol::ThreadItemsListResponse>,
+    },
+    SavedSideChatsLoaded {
+        backend_id: crate::backend_id::BackendId,
+        parent: ThreadId,
+        request: uuid::Uuid,
+        result: Result<SavedSideChatData, String>,
     },
 
     /// Submit an op to the specified thread, regardless of current focus.
@@ -406,17 +584,23 @@ pub(crate) enum AppEvent {
 
     /// Sign the challenge associated with an approved elicitation.
     UserVerificationApproved {
+        prompt_cancelled: tokio_util::sync::CancellationToken,
         thread_id: ThreadId,
         server_name: String,
         request_id: AppServerRequestId,
     },
     /// Return a controller-owned verification result, never a native provider handle.
     UserVerificationFinished {
+        prompt_cancelled: tokio_util::sync::CancellationToken,
+        backend_id: BackendId,
         thread_id: ThreadId,
         server_name: String,
         request_id: AppServerRequestId,
         attempt_id: Uuid,
-        result: Result<codex_app_server_protocol::UserVerificationProof, String>,
+        result: Result<
+            codex_app_server_protocol::UserVerificationProof,
+            crate::app_command::UserVerificationFailure,
+        >,
     },
 
     /// Interrupt, fork, and retry a safety-buffered turn with the server-selected model.
@@ -426,6 +610,13 @@ pub(crate) enum AppEvent {
         model: String,
         turn: AppCommand,
         prompt: UserMessage,
+    },
+
+    /// Fork before a blocked turn and send the selected safer follow-up.
+    ContinueSafetyRecourse {
+        thread_id: ThreadId,
+        turn_id: String,
+        prompt: String,
     },
 
     /// Deliver a synthetic history lookup response to a specific thread channel.
@@ -441,13 +632,15 @@ pub(crate) enum AppEvent {
 
     /// One background-loaded page of older Ctrl+T transcript history.
     OlderThreadHistoryLoaded {
-        thread_id: ThreadId,
+        key: crate::backend_id::ThreadKey,
         cursor: String,
         result: Result<ThreadItemsListResponse, String>,
     },
 
     /// Open the filename prompt for an on-demand Markdown transcript export.
-    OpenTranscriptExportFilePrompt,
+    OpenTranscriptExportFilePrompt {
+        alternative_to: Option<PathBuf>,
+    },
     /// Open retained warnings without changing the draft or transcript position.
     OpenWarnings,
     /// Copy a diagnostic and acknowledge in the footer, without appending history.
@@ -464,8 +657,20 @@ pub(crate) enum AppEvent {
         destination: TranscriptExportDestination,
     },
 
+    /// Select a response or block directly in the owned transcript.
+    SelectTranscriptCopy {
+        guard: Arc<crate::copy_input_guard::CopyInputGuard>,
+    },
+
+    /// Retry queued input after the transcript copy owner is released.
+    TranscriptCopyClosed,
+
+    /// Release queued input after earlier editor actions have been applied.
+    ResumeQueuedInput(Arc<()>),
+
     /// Copy text through the session clipboard worker.
     CopySelection {
+        feedback: Option<crate::chatwidget::StatusCopyFeedback>,
         text: Arc<str>,
         label: String,
         format: crate::clipboard_copy::CopyFormat,
@@ -501,6 +706,33 @@ pub(crate) enum AppEvent {
     /// Start a new session, optionally assigning it a name.
     NewSession {
         name: Option<String>,
+    },
+
+    /// Resolve the /new host before offering choices about the displayed checkout.
+    ChooseNewSessionCheckout {
+        name: Option<String>,
+    },
+
+    /// Start on the current worktree's host, ignoring the saved new-thread host.
+    NewSessionInCurrentWorktree {
+        name: Option<String>,
+    },
+
+    /// Move an empty conversation to the next connected backend.
+    CycleNewConversationBackend,
+
+    /// Show the saved environments for the empty Cloud draft.
+    ChooseCloudEnvironment,
+
+    /// Move the empty Cloud draft to the selected environment.
+    StartCloudConversation {
+        source: crate::backend_id::ThreadKey,
+        saved_environment: Option<codex_app_server_client::SavedEnvironment>,
+    },
+
+    /// Continue a provider-locked conversation in a fresh chat using its saved history.
+    ContinueProviderChat {
+        thread_id: ThreadId,
     },
 
     /// Create a managed checkout and start or fork a session into it.
@@ -545,11 +777,14 @@ pub(crate) enum AppEvent {
 
     /// Result of the fresh startup thread that is attached after the input UI is live.
     StartupThreadStarted {
+        backend_id: crate::backend_id::BackendId,
         result: color_eyre::Result<AppServerStartedThread>,
+        cloud_environment: Option<codex_app_server_client::SavedEnvironment>,
     },
 
     /// Register a tool-created or resumed background thread and its overview metadata.
     DynamicToolThreadStarted {
+        backend_id: Option<crate::backend_id::BackendId>,
         thread: Thread,
         task_tools_available: bool,
         registered: tokio::sync::oneshot::Sender<()>,
@@ -557,12 +792,15 @@ pub(crate) enum AppEvent {
 
     /// Return a completed client-owned dynamic tool call to app server.
     DynamicToolCallCompleted {
+        backend_id: crate::backend_id::BackendId,
+        generation: uuid::Uuid,
         request_id: AppServerRequestId,
         response: DynamicToolCallResponse,
     },
 
     /// Register task tools inherited by a dynamically created thread.
     TaskToolsAvailable {
+        backend_id: crate::backend_id::BackendId,
         thread_id: ThreadId,
     },
 
@@ -570,6 +808,18 @@ pub(crate) enum AppEvent {
     /// previous chat resumable.
     ClearUi {
         name: Option<String>,
+    },
+
+    /// Release input and drawing after the destination snapshot's queued history edits.
+    ThreadReplayFinished(ThreadId),
+
+    /// Deliver the original pointer press after the target conversation's replay finishes.
+    SidePanePressAfterReplay {
+        peer: ThreadId,
+        draft_cursor: Option<usize>,
+        thread_id: ThreadId,
+        area: ratatui::layout::Rect,
+        press: crossterm::event::MouseEvent,
     },
 
     /// Clear history queued by the previous thread before the new thread's replay events.
@@ -582,12 +832,9 @@ pub(crate) enum AppEvent {
         enabled: bool,
     },
 
-    /// Clear the current context, start a fresh session, and submit an initial user message.
-    ///
-    /// This is the Plan Mode handoff path: the previous thread remains resumable, but the model
-    /// sees only the explicit prompt carried in `text` once the new session is configured.
-    ClearUiAndSubmitUserMessage {
-        text: String,
+    /// Start a fresh session with a reference to the approved plan file.
+    ImplementPlanInFreshSession {
+        plan: String,
     },
 
     /// Open the resume picker inside the running TUI session.
@@ -599,10 +846,25 @@ pub(crate) enum AppEvent {
     /// Resume a thread by UUID or thread name inside the running TUI session.
     ResumeSessionByIdOrName(String),
 
-    /// Archive the current active main thread and exit after it succeeds.
-    ArchiveCurrentThread,
+    /// Reattach an externally unarchived thread only while it remains displayed and unarchived.
+    ResumeUnarchivedThread(ThreadId),
 
-    /// Permanently delete the current active main thread and exit after it succeeds.
+    /// Attach a conversation through the registered backend that owns it.
+    ResumeBackendSession(crate::resume_picker::SessionTarget),
+
+    /// Archive the current active main thread and return to the command center.
+    ArchiveCurrentThread,
+    /// Show the loss warning for the displayed side chat before archiving.
+    RequestSideArchive(ThreadId),
+    /// Archive the confirmed side chat, provided it is still displayed.
+    ArchiveSideThread(ThreadId),
+    ArchiveFinished {
+        backend_id: crate::backend_id::BackendId,
+        thread_id: ThreadId,
+        result: Result<(), String>,
+    },
+
+    /// Permanently delete the current active main thread and return to the command center.
     DeleteCurrentThread,
 
     /// Fork the current session into a new thread, optionally assigning it a name.
@@ -628,6 +890,8 @@ pub(crate) enum AppEvent {
     /// escape hatch that skips shutdown and may drop in-flight work (e.g.,
     /// background tasks, rollout flush, or child process cleanup).
     Exit(ExitMode),
+    /// The user accepted stopping other sessions owned by this embedded server.
+    ConfirmedEmbeddedExit(ExitMode),
 
     /// Apply a choice from the running-task exit menu to its originating thread.
     RunningTaskExit {
@@ -753,16 +1017,23 @@ pub(crate) enum AppEvent {
         result: Result<ConsumeAccountRateLimitResetCreditResponse, String>,
     },
 
+    /// Restore the displayed thread's live terminals after replaying its history.
+    RestoreBackgroundTerminals(ThreadId),
+    BackgroundTerminalsLoaded {
+        request_id: Uuid,
+        terminals: Vec<codex_app_server_protocol::ThreadBackgroundTerminal>,
+    },
+
     /// Fetch backend-estimated usage for the currently visible enterprise thread.
     RefreshThreadUsage {
         thread_id: ThreadId,
-        request_id: u64,
+        request_id: Uuid,
     },
 
     /// Result of fetching backend-estimated usage for a specific thread.
     ThreadUsageLoaded {
         thread_id: ThreadId,
-        request_id: u64,
+        request_id: Uuid,
         result: Result<ThreadUsageOutcome, String>,
     },
 
@@ -775,7 +1046,7 @@ pub(crate) enum AppEvent {
 
     /// Fetch workspace messages for the status-line headline item.
     RefreshStatusLineWorkspaceHeadline {
-        request_id: u64,
+        request_id: Uuid,
     },
 
     /// Commit settled asynchronous usage output after active-output barriers clear.
@@ -812,8 +1083,24 @@ pub(crate) enum AppEvent {
         result: Result<ConnectorsSnapshot, String>,
     },
 
-    /// Result of computing a `/diff` command.
-    DiffResult(PathBuf, String),
+    /// Start a working tree diff in the invoking conversation.
+    OpenDiff {
+        thread_id: Option<ThreadId>,
+        cwd: PathUri,
+    },
+
+    /// Result for a specific, possibly backgrounded Diff tab.
+    SidebarDiffLoaded {
+        request: Uuid,
+        text: String,
+    },
+
+    /// Result for the standalone `/diff` pager.
+    DiffResult {
+        thread_id: Option<ThreadId>,
+        cwd: PathUri,
+        text: String,
+    },
 
     /// Open the app link view in the bottom pane.
     OpenAppLink {
@@ -864,6 +1151,7 @@ pub(crate) enum AppEvent {
 
     /// Result of restoring the configured ambient pet during startup.
     ConfiguredPetLoaded {
+        generation: ConfiguredPetLoadGeneration,
         pet_id: String,
         result: Result<Option<crate::pets::AmbientPet>, String>,
     },
@@ -890,13 +1178,14 @@ pub(crate) enum AppEvent {
         cwd: PathBuf,
     },
 
-    /// Fetch lifecycle hook inventory for the provided working directory.
+    /// Fetch lifecycle hook inventory for the current thread or working directory.
     FetchHooksList {
-        cwd: PathBuf,
+        target: crate::hooks_rpc::HooksListTarget,
     },
 
     /// Result of fetching plugin marketplace state.
     PluginsLoaded {
+        generation: ConnectorScopeGeneration,
         cwd: PathBuf,
         result: Result<PluginListResponse, String>,
     },
@@ -909,6 +1198,7 @@ pub(crate) enum AppEvent {
 
     /// Result of explicitly fetching remote-backed plugin sections.
     PluginRemoteSectionsLoaded {
+        generation: ConnectorScopeGeneration,
         cwd: PathBuf,
         marketplaces: Vec<PluginMarketplaceEntry>,
         section_errors: Vec<PluginRemoteSectionError>,
@@ -916,8 +1206,8 @@ pub(crate) enum AppEvent {
 
     /// Result of fetching lifecycle hook inventory.
     HooksLoaded {
-        cwd: PathBuf,
-        result: Result<codex_app_server_protocol::HooksListResponse, String>,
+        target: crate::hooks_rpc::HooksListTarget,
+        result: Result<codex_app_server_protocol::HooksListEntry, String>,
     },
 
     /// Open the prompt for adding a marketplace source.
@@ -936,6 +1226,7 @@ pub(crate) enum AppEvent {
 
     /// Result of adding a marketplace.
     MarketplaceAddLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         source: String,
         result: Result<MarketplaceAddResponse, String>,
@@ -961,6 +1252,7 @@ pub(crate) enum AppEvent {
 
     /// Result of removing a marketplace.
     MarketplaceRemoveLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         marketplace_name: String,
         marketplace_display_name: String,
@@ -980,6 +1272,7 @@ pub(crate) enum AppEvent {
 
     /// Result of upgrading configured Git marketplaces.
     MarketplaceUpgradeLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         result: Result<MarketplaceUpgradeResponse, String>,
     },
@@ -1021,6 +1314,7 @@ pub(crate) enum AppEvent {
 
     /// Result of installing a plugin.
     PluginInstallLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         location: PluginLocation,
         plugin_name: String,
@@ -1037,6 +1331,7 @@ pub(crate) enum AppEvent {
 
     /// Result of uninstalling a plugin.
     PluginUninstallLoaded {
+        owner: BackendId,
         cwd: PathBuf,
         plugin_id: String,
         plugin_display_name: String,
@@ -1052,6 +1347,7 @@ pub(crate) enum AppEvent {
 
     /// Result of enabling or disabling a plugin.
     PluginEnabledSet {
+        owner: BackendId,
         cwd: PathBuf,
         plugin_id: String,
         enabled: bool,
@@ -1060,11 +1356,24 @@ pub(crate) enum AppEvent {
 
     /// Refresh plugin mention bindings from the current config.
     RefreshPluginMentions,
+    RefreshCloudPluginPicker,
 
     /// Result of refreshing plugin mention bindings.
     PluginMentionsLoaded {
+        generation: ConnectorScopeGeneration,
+        backend: crate::backend_id::BackendId,
+        request_id: Uuid,
         cwd: PathBuf,
-        plugins: Option<Vec<PluginCapabilitySummary>>,
+        result: color_eyre::Result<Option<Vec<PluginCapabilitySummary>>>,
+    },
+
+    /// Show an installed account plugin without changing the draft.
+    OpenCloudPluginDetail {
+        thread_id: ThreadId,
+        plugin_id: String,
+    },
+    OpenCloudPluginsList {
+        thread_id: ThreadId,
     },
 
     /// Advance the post-install plugin app-auth flow.
@@ -1083,6 +1392,7 @@ pub(crate) enum AppEvent {
 
     StartMcpLogin {
         name: String,
+        environment_id: Option<String>,
         thread_id: ThreadId,
     },
 
@@ -1104,7 +1414,15 @@ pub(crate) enum AppEvent {
     /// command path because those callers expect the visible skill state to be current when their command
     /// completes.
     SkillsListLoaded {
-        cwd: PathBuf,
+        cwd: PathUri,
+        result: Result<SkillsListResponse, String>,
+    },
+
+    /// Result of the skills refresh issued while replaying a docked conversation.
+    SideReplaySkillsLoaded {
+        request_id: Uuid,
+        thread_id: ThreadId,
+        cwd: PathUri,
         result: Result<SkillsListResponse, String>,
     },
 
@@ -1120,6 +1438,12 @@ pub(crate) enum AppEvent {
     FollowTranscript,
 
     InsertHistoryCell(Box<dyn HistoryCell>),
+    InsertRecoveredHistoryCell {
+        cell: Box<dyn HistoryCell>,
+        order: Arc<crate::thread_transcript::RecoveryOrder>,
+    },
+    /// Finish a command whose running cell has already been committed to history.
+    CompleteBackgroundCommand(Box<crate::exec_cell::ExecCell>),
     /// FIFO barrier after the completed turn's history insertions.
     TurnTipReady {
         thread_id: ThreadId,
@@ -1134,6 +1458,9 @@ pub(crate) enum AppEvent {
         control: VoiceControl,
     },
     RealtimeConversationStateChanged,
+    RealtimeSessionLockStopped {
+        thread_id: ThreadId,
+    },
     BackgroundVoiceError {
         thread_id: ThreadId,
         message: String,
@@ -1142,24 +1469,36 @@ pub(crate) enum AppEvent {
     /// Finish buffering initial resume replay after all replay events have been queued.
     EndInitialHistoryReplayBuffer,
 
-    /// Replace the contiguous run of streaming `AgentMessageCell`s at the end of
-    /// the transcript with a single `AgentMarkdownCell` that stores the raw
+    /// Replace this answer's streaming `AgentMessageCell`s with a single `AgentMarkdownCell` that stores the raw
     /// markdown source and re-renders from it on resize.
     ///
     /// Emitted by `ChatWidget::flush_answer_stream_with_separator` after stream
     /// finalization. The `App` handler walks backward through `transcript_cells`
     /// to find the `AgentMessageCell` run and splices in the consolidated cell.
     /// The `cwd` keeps local file-link display stable across the final re-render.
-    /// `scrollback_reflow` lets table-tail finalization force the already-emitted
-    /// terminal scrollback to be rebuilt from the consolidated source-backed cell.
+    /// `scrollback_reflow` requests a rebuild when finalization can change rows
+    /// already in terminal scrollback, such as links resolved by late definitions.
     /// `deferred_history_cell` lets callers add the final stream tail to the
     /// transcript without first writing its provisional render to scrollback.
     ConsolidateAgentMessage {
+        /// Bounds the search across notices, including when the stream emitted no cells.
+        emitted_cells: usize,
+        phase: Option<codex_protocol::models::MessagePhase>,
+        interrupted_item: Option<(String, String)>,
+        completed_item_id: Option<String>,
         source: String,
+        copy_source: Option<String>,
         cwd: PathBuf,
         inline_visualization_context: Option<InlineVisualizationContext>,
         scrollback_reflow: ConsolidationScrollbackReflow,
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
+    },
+
+    /// Update a message already committed before a tool started with its completed text.
+    CorrectFlushedAgentMessage {
+        preserve_scrollback: bool,
+        item: (String, String),
+        cell: crate::history_cell::AgentMarkdownCell,
     },
 
     /// Replace the contiguous run of streaming `ProposedPlanStreamCell`s at the
@@ -1167,7 +1506,7 @@ pub(crate) enum AppEvent {
     ///
     /// Emitted by `ChatWidget::on_plan_item_completed` after plan stream
     /// finalization.
-    ConsolidateProposedPlan(String),
+    ConsolidateProposedPlan(crate::streaming::controller::FinalizedPlan),
 
     StartCommitAnimation,
     StopCommitAnimation,
@@ -1184,7 +1523,20 @@ pub(crate) enum AppEvent {
     /// Update the current model slug in the running app and widget.
     UpdateModel(String),
 
-    /// Apply a final Astra picker action and offer the flourish only if it changed the model on
+    /// A queued action may only change the chat on the backend that displayed the picker.
+    ScopedModelPicker {
+        backend: crate::backend_id::BackendId,
+        thread_id: Option<ThreadId>,
+        event: Box<AppEvent>,
+    },
+
+    /// Apply a model-picker selection to the active conversation and saved local defaults.
+    ApplyModelSelection {
+        model: String,
+        effort: Option<ReasoningEffort>,
+    },
+
+    /// Apply an explicit Astra selection and offer the flourish only if it changed the model on
     /// its original task. Automatic model updates do not use this event.
     AstraSelectedFromModelPicker {
         thread_id: ThreadId,
@@ -1196,7 +1548,14 @@ pub(crate) enum AppEvent {
     RealtimeWebrtcOfferCreated {
         thread_id: ThreadId,
         attempt_id: u64,
-        result: Result<StartedRealtimeWebrtcSession, String>,
+        result: Result<StartedRealtimeWebrtcSession, RealtimeWebrtcStartupFailure>,
+    },
+
+    /// Provider negotiation completed for this local voice startup attempt.
+    RealtimeCallCreated {
+        thread_id: ThreadId,
+        attempt_id: u64,
+        result: color_eyre::Result<crate::realtime_call::CreatedCall>,
     },
 
     /// Result of establishing the WebRTC connection for an active voice attempt.
@@ -1222,16 +1581,34 @@ pub(crate) enum AppEvent {
         effort: Option<ReasoningEffort>,
     },
 
-    /// Apply a model and effort only to the active session, preserving saved defaults.
+    /// Apply a model, effort, and optional speed only to the active session, preserving saved defaults.
     SelectSessionModel {
         model: String,
         effort: Option<ReasoningEffort>,
+        service_tier: Option<String>,
+    },
+
+    OpenQuickDialEditor {
+        target: crate::chatwidget::quick_dials::QuickDialEditorTarget,
+        dial: Option<codex_config::types::QuickDial>,
+    },
+    OpenQuickDialSavePicker(codex_config::types::QuickDial),
+    ConfirmQuickDial {
+        slot: u8,
+        dial: Option<codex_config::types::QuickDial>,
+    },
+    SaveQuickDial {
+        slot: u8,
+        dial: Option<codex_config::types::QuickDial>,
+    },
+    RecallQuickDial {
+        slot: u8,
+        thread_id: Option<ThreadId>,
     },
 
     /// Show the cyber auto-review notice after the model selection confirmation.
     CyberModelAutoReviewNotice,
 
-    /// Read the owning server preference before showing the voice picker.
     OpenRealtimeSettings,
     OpenRealtimeSoundDevices,
     OpenRealtimeVoices,
@@ -1254,9 +1631,22 @@ pub(crate) enum AppEvent {
         channel: Option<codex_config::config_toml::MicrophoneChannels>,
     },
 
-    /// Save the voice for subsequent conversations through the app server.
+    RealtimeVoicesLoaded {
+        origin: Option<ThreadId>,
+        result: anyhow::Result<codex_app_server_protocol::AccountVoiceSettingsReadResponse>,
+    },
     PersistRealtimeVoiceSelection {
-        voice: codex_protocol::protocol::RealtimeVoice,
+        voice: codex_app_server_protocol::AccountVoiceOption,
+    },
+    RealtimeVoiceSaved {
+        origin: Option<ThreadId>,
+        result: anyhow::Result<String>,
+    },
+
+    /// Toggle the service tier staged for the next Cloud submission.
+    ToggleCloudServiceTier {
+        thread_id: ThreadId,
+        tier: String,
     },
 
     /// Persist the selected service tier to the appropriate config.
@@ -1269,12 +1659,24 @@ pub(crate) enum AppEvent {
         thread_id: ThreadId,
         enabled: bool,
     },
+    /// Disable Daybreak after explicit account-scoped metadata excludes it for the selected model.
+    DisableUnavailableDaybreak {
+        thread_id: ThreadId,
+        model: String,
+    },
 
+    /// Adopt the widget's active catalog without requesting another model list.
+    SyncModelCatalog,
     /// Fetch the current catalog even when cached models produce no picker.
     FetchModels {
         request_id: uuid::Uuid,
     },
     ModelsLoaded {
+        request_id: uuid::Uuid,
+        result: Result<Vec<ModelPreset>, String>,
+    },
+    /// Finished the API-key compatibility check; do not check the same catalog again.
+    ApiKeyCompatModelsLoaded {
         request_id: uuid::Uuid,
         result: Result<Vec<ModelPreset>, String>,
     },
@@ -1444,7 +1846,7 @@ pub(crate) enum AppEvent {
 
     /// Enable or disable a skill by path.
     SetSkillEnabled {
-        path: AbsolutePathBuf,
+        path: PathUri,
         enabled: bool,
     },
 
@@ -1489,6 +1891,11 @@ pub(crate) enum AppEvent {
     /// Re-open the permissions presets popup.
     OpenPermissionsPopup,
 
+    /// Resolve an inline permission profile after any app-owned platform preflight.
+    ResolvePermissionProfile {
+        profile_id: String,
+    },
+
     /// Open the branch picker option from the review popup.
     OpenReviewBranchPicker(PathBuf),
 
@@ -1512,13 +1919,16 @@ pub(crate) enum AppEvent {
         crate::bottom_pane::user_verification::UserVerificationRequest,
     ),
 
+    /// Open feedback for the active connection.
+    OpenFeedback,
+
     /// Open the feedback note entry overlay after the user selects a category.
     OpenFeedbackNote {
         category: FeedbackCategory,
         include_logs: bool,
     },
 
-    /// Open the upload consent popup for feedback after selecting a category.
+    /// Open the attachment consent popup for feedback after selecting a category.
     OpenFeedbackConsent {
         category: FeedbackCategory,
     },
@@ -1529,14 +1939,15 @@ pub(crate) enum AppEvent {
         reason: Option<String>,
         turn_id: Option<String>,
         include_logs: bool,
+        destination: FeedbackDestination,
     },
 
-    /// Result of a feedback upload request initiated by the TUI.
+    /// Delivery result for the thread that requested feedback.
     FeedbackSubmitted {
         origin_thread_id: Option<ThreadId>,
         category: FeedbackCategory,
         include_logs: bool,
-        result: Result<String, String>,
+        result: Result<FeedbackReceipt, String>,
     },
 
     /// Launch the external editor after a normal draw has completed.
@@ -1549,12 +1960,12 @@ pub(crate) enum AppEvent {
     },
     /// Async update of Git summary fields for status line rendering.
     StatusLineGitSummaryUpdated {
-        cwd: PathBuf,
+        task: tokio::task::Id,
         summary: crate::chatwidget::StatusLineGitSummary,
     },
     /// Async update of the workspace notification headline for status line rendering.
     StatusLineWorkspaceHeadlineUpdated {
-        request_id: u64,
+        request_id: Uuid,
         result: Result<crate::workspace_messages::WorkspaceHeadlineFetchResult, String>,
     },
     /// Apply a user-confirmed status-line item ordering/selection.
@@ -1564,6 +1975,22 @@ pub(crate) enum AppEvent {
     },
     /// Dismiss the status-line setup UI without changing config.
     StatusLineSetupCancelled,
+    OpenStatuslinePicker(crate::key_hint::KeyBinding),
+    CloseStatuslinePicker(uuid::Uuid),
+    ChooseStatuslineProvider {
+        scan: uuid::Uuid,
+        id: Option<crate::statusline_provider::ProviderId>,
+        key: crate::key_hint::KeyBinding,
+    },
+    CreateCustomStatusline {
+        backend: Option<crate::backend_id::BackendId>,
+        thread_id: Option<ThreadId>,
+        key: crate::key_hint::KeyBinding,
+    },
+    StatuslinePicker {
+        scan: uuid::Uuid,
+        updates: Vec<crate::statusline_provider::discovery::DiscoveryUpdate>,
+    },
 
     /// Apply a user-confirmed terminal-title item ordering/selection.
     TerminalTitleSetup {
@@ -1575,6 +2002,34 @@ pub(crate) enum AppEvent {
     },
     /// Dismiss the terminal-title setup UI without changing config.
     TerminalTitleSetupCancelled,
+
+    /// Remember the Command Center grouping across launches.
+    PersistAgentsOverviewGrouping(codex_config::types::AgentsOverviewGrouping),
+
+    Provider(crate::app::provider::Event),
+
+    /// Open an existing editor above the configuration panel.
+    OpenConfigEditor(crate::config_panel::ConfigEditorHandoff),
+
+    /// Schedule a notification preview with time to switch away from the terminal.
+    TestConfigNotification,
+
+    /// Send the matching scheduled preview regardless of the configured focus condition.
+    SendConfigTestNotification {
+        generation: u64,
+    },
+
+    /// Requests saving a local `/config` preference and refreshing its effective value.
+    SaveConfigPreference(crate::config_panel::ConfigPreference),
+
+    /// Save the connected server's reasoning-summary default for new chats.
+    SaveReasoningSummary {
+        backend: BackendId,
+        summary: codex_protocol::config_types::ReasoningSummary,
+    },
+
+    /// Refresh the connected server's reasoning-summary default without writing config.
+    RefreshConfigReasoningSummary,
 
     /// Save the transcript renderer preference for the next launch only.
     FullscreenTranscriptSelected {
@@ -1638,6 +2093,8 @@ pub(crate) enum AppEvent {
 
     /// Deliver the result of starting a recap's temporary thread.
     RecapStarted {
+        backend_id: BackendId,
+        origin: OriginRequestHandle,
         thread_id: ThreadId,
         request_id: Uuid,
         trigger: RecapTrigger,
@@ -1649,6 +2106,7 @@ pub(crate) enum AppEvent {
 
     /// Deliver the generated recap from a temporary structured turn.
     RecapGenerated {
+        backend_id: BackendId,
         thread_id: ThreadId,
         request_id: Uuid,
         trigger: RecapTrigger,
@@ -1701,4 +2159,29 @@ pub(crate) enum FeedbackCategory {
     Bug,
     SafetyCheck,
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackDestination {
+    OpenAi,
+    LocalZip,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FeedbackReceipt {
+    Uploaded { thread_id: String },
+    Saved { path: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SideStartMode {
+    Reuse,
+    New,
+}
+
+/// Whether a sidebar action closes a live tab or also archives its saved conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideChatRemoval {
+    CloseTab,
+    Archive,
 }

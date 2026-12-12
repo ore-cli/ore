@@ -12,6 +12,7 @@ use crate::provider::Provider;
 use crate::requests::headers::build_session_headers;
 use crate::requests::headers::insert_header;
 use crate::requests::headers::subagent_header;
+use codex_protocol::models::AudioReference;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::FunctionCallOutputPayload;
@@ -217,7 +218,7 @@ impl<'a> ChatRequestBuilder<'a> {
                     for c in content {
                         match c {
                             ContentItem::InputText { text: t }
-                            | ContentItem::OutputText { text: t } => {
+                            | ContentItem::OutputText { text: t, .. } => {
                                 text.push_str(t);
                                 items.push(json!({"type":"text","text": t}));
                             }
@@ -225,11 +226,9 @@ impl<'a> ChatRequestBuilder<'a> {
                                 needs_block_list = true;
                                 items.push(chat_image_item(image));
                             }
-                            ContentItem::InputAudio { audio_url, .. } => {
+                            ContentItem::InputAudio { audio } => {
                                 needs_block_list = true;
-                                items.push(
-                                    json!({"type":"input_audio","input_audio": {"data": audio_url}}),
-                                );
+                                items.push(chat_audio_item(audio));
                             }
                         }
                     }
@@ -487,9 +486,7 @@ fn tool_result_content(output: &FunctionCallOutputPayload) -> Value {
                 (!text.is_empty()).then(|| json!({"type":"text","text": text}))
             }
             FunctionCallOutputContentItem::InputImage { image, .. } => Some(chat_image_item(image)),
-            FunctionCallOutputContentItem::InputAudio { audio_url, .. } => {
-                Some(json!({"type":"input_audio","input_audio": {"data": audio_url}}))
-            }
+            FunctionCallOutputContentItem::InputAudio { audio } => Some(chat_audio_item(audio)),
             // Responses-only; the Chat API has no equivalent.
             FunctionCallOutputContentItem::EncryptedContent { .. } => None,
         })
@@ -548,6 +545,19 @@ fn chat_image_item(image: &ImageReference) -> Value {
         }
         ImageReference::File { file_id } => {
             json!({"type":"text","text": format!("[image omitted: {file_id} is an OpenAI file reference this provider cannot fetch]")})
+        }
+    }
+}
+
+/// Audio follows images: a provider that is not OpenAI cannot fetch an OpenAI
+/// file reference, so it is named in text rather than sent as a dangling id.
+fn chat_audio_item(audio: &AudioReference) -> Value {
+    match audio {
+        AudioReference::Inline { audio_url } => {
+            json!({"type":"input_audio","input_audio": {"data": audio_url}})
+        }
+        AudioReference::File { file_id } => {
+            json!({"type":"text","text": format!("[audio omitted: {file_id} is an OpenAI file reference this provider cannot fetch]")})
         }
     }
 }
@@ -631,6 +641,8 @@ mod tests {
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }];
         let req = ChatRequestBuilder::new("gpt-test", "inst", &prompt_input, &[])
             .build(&provider())
@@ -649,6 +661,8 @@ mod tests {
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }];
         let req = ChatRequestBuilder::new("gpt-test", "inst", &prompt_input, &[])
             .conversation_id(Some("conv-1".into()))
@@ -680,6 +694,8 @@ mod tests {
                 }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -689,6 +705,8 @@ mod tests {
                 namespace: None,
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -698,6 +716,8 @@ mod tests {
                 namespace: None,
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCall {
                 id: None,
@@ -707,6 +727,8 @@ mod tests {
                 namespace: None,
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCallOutput {
                 id: None,
@@ -777,6 +799,8 @@ mod tests {
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }
     }
 
@@ -786,9 +810,13 @@ mod tests {
             role: "assistant".to_string(),
             content: vec![ContentItem::OutputText {
                 text: text.to_string(),
+                annotations: None,
+                logprobs: None,
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }
     }
 
@@ -818,6 +846,8 @@ mod tests {
                 namespace: None,
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCallOutput {
                 id: None,
@@ -895,6 +925,8 @@ mod tests {
             }],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         };
         let messages = messages_of(&[user_message("look at this"), with_image]);
 
@@ -918,6 +950,8 @@ mod tests {
                 call_id: "call-1".to_string(),
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
         ]);
 
@@ -939,6 +973,7 @@ mod tests {
                 namespace: Some("mcp__editor".to_string()),
                 input: "*** Begin Patch".to_string(),
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
             },
         ]);
 
@@ -958,11 +993,15 @@ mod tests {
                     text: "transcribe this".to_string(),
                 },
                 ContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    audio: codex_protocol::models::AudioReference::Inline {
+                        audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    },
                 },
             ],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         };
         let messages = messages_of(&[with_audio]);
 
@@ -1168,6 +1207,7 @@ mod tests {
                 input: "print(1)".to_string(),
                 status: None,
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
             },
             ResponseItem::CustomToolCallOutput {
                 id: None,
@@ -1230,6 +1270,8 @@ mod tests {
                     namespace: None,
                     internal_chat_message_metadata_passthrough: None,
                     encrypted_function_args: None,
+                    encrypted_content: None,
+                    status: None,
                 },
                 assistant_message("done"),
             ],
@@ -1262,6 +1304,8 @@ mod tests {
                 namespace: None,
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             ResponseItem::FunctionCallOutput {
                 id: None,

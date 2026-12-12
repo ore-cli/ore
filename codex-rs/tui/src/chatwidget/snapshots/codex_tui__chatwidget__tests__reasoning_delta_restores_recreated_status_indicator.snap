@@ -3,9 +3,12 @@ source: tui/src/chatwidget/tests/status_and_layout.rs
 expression: normalized_backend_snapshot(terminal.backend())
 ---
 "                                                                                "
+"• Running sleep 2                                                               "
+"                                                                                "
 "• Checking files and preparing a response (0s • esc to interrupt) · 1 backgroun…"
 "                                                                                "
 "                                                                                "
 "› Ask Ore to do anything                                                        "
 "                                                                                "
 "  GPT-5.6-Sol default · /tmp/project                                            "
+"  ? for shortcuts                                                               "

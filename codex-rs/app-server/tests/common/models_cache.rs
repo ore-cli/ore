@@ -31,11 +31,13 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         available_access_programs: preset.available_access_programs.clone(),
         upgrade: preset.upgrade.as_ref().map(Into::into),
         model_messages: Some(ModelMessages {
+            apps: None,
+            plugins: None,
             content_filter_guidance: None,
             persistent_instructions: None,
+            persistent_turn_budget: None,
             tools: None,
-            instructions_template: Some("base instructions".to_string()),
-            instructions_variables: None,
+            instructions_template: Some("base instructions".into()),
             approvals: None,
             collaboration_modes: None,
             auto_review: None,
@@ -64,8 +66,8 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         supports_experimental_context: false,
         use_responses_lite: false,
         supports_reasoning_effort_updates: false,
@@ -77,6 +79,9 @@ fn preset_to_info(preset: &ModelPreset, priority: i32) -> ModelInfo {
         tool_mode: None,
         multi_agent_version: preset.multi_agent_version,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
     }
 }
 

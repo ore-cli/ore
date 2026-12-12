@@ -15,9 +15,10 @@
 //! every column's width and reshape all prior rows.  The holdback mechanism
 //! (`table_holdback_state`) detects pipe-table patterns (header + delimiter
 //! pair) in the accumulated source and keeps content from the table header
-//! onward as mutable tail until the stream finalizes. Holdback is enabled for
-//! agent and proposed-plan streams. Lines in `Outside` and `Markdown` fence
-//! contexts are scanned; lines inside non-markdown fences are skipped.
+//! onward as mutable tail until its containing top-level block is stable.
+//! Holdback is enabled for agent and proposed-plan streams. Lines in `Outside`
+//! and `Markdown` fence contexts are scanned; lines inside non-markdown fences
+//! are skipped.
 //!
 //! Transformable fences stay mutable while their containing top-level block is last. Markdown
 //! fences may gain literal delimiters when table rendering is disabled. For Mermaid, the closing fence replaces
@@ -147,21 +148,23 @@ impl StreamCore {
     /// immediately disappear on the next delta. Unterminated prose gets a separate,
     /// bounded preview that never advances the stable boundary.
     fn push_delta(&mut self, delta: &str) -> bool {
-        if !delta.is_empty() {
-            self.state.has_seen_delta = true;
-        }
         self.state.collector.push_delta(delta);
+        // Keep leading whitespace for Markdown indentation, but don't display it on its own.
+        let first_text = !self.state.has_text;
+        if first_text && delta.trim().is_empty() {
+            return false;
+        }
+        self.state.has_text = true;
 
         if delta.contains('\n') {
             self.preview = ProsePreview::default();
         }
         let mut enqueued = false;
-        if delta.contains('\n')
+        if (first_text || delta.contains('\n'))
             && let Some(range) = self.state.collector.commit_complete_source()
         {
             let source = self.state.collector.committed_source();
             let committed_source = &source[range];
-            self.holdback_scanner.push_source_chunk(committed_source);
             self.render.append(
                 source,
                 committed_source,
@@ -170,6 +173,8 @@ impl StreamCore {
                 self.render_mode,
                 self.inline_visualization_context.as_ref(),
             );
+            self.holdback_scanner
+                .scan(source, self.render.completed_source_len);
             enqueued = self.sync_stable_queue();
         }
         let preview_changed = self.refresh_preview();
@@ -177,6 +182,9 @@ impl StreamCore {
     }
 
     fn refresh_preview(&mut self) -> bool {
+        if !self.state.has_text {
+            return false;
+        }
         let pending = self.state.collector.pending_source();
         let prose_preview = self.holdback_scanner.allows_prose_preview();
         let math = self.render_mode == HistoryRenderMode::Rich
@@ -385,6 +393,8 @@ impl StreamCore {
             self.render_mode,
             self.inline_visualization_context.as_ref(),
         );
+        self.holdback_scanner
+            .scan(source, self.render.completed_source_len);
         if let Some(start) = previous_tail_start.or(self.active_tail_source_start(self.render_mode))
         {
             let prefix_len = |width, mode| {
@@ -585,7 +595,7 @@ impl StreamCore {
 /// Wraps [`StreamCore`] and adds `AgentMessageCell` emission styling.
 pub(crate) struct StreamController {
     core: StreamCore,
-    header_emitted: bool,
+    emitted_cells: usize,
 }
 
 impl StreamController {
@@ -618,8 +628,12 @@ impl StreamController {
     ) -> Self {
         Self {
             core: StreamCore::new(width, cwd, render_mode, inline_visualization_context),
-            header_emitted: false,
+            emitted_cells: 0,
         }
+    }
+
+    pub(crate) fn has_text(&self) -> bool {
+        self.core.state.has_text
     }
 
     pub(crate) fn push(&mut self, delta: &str) -> bool {
@@ -630,7 +644,7 @@ impl StreamController {
     /// markdown source for consolidation.
     pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
         let (remaining, source) = self.core.finalize_remaining();
-        if source.is_empty() {
+        if !self.has_text() {
             self.core.reset();
             return (None, None);
         }
@@ -672,12 +686,51 @@ impl StreamController {
 
     #[inline]
     pub(crate) fn tail_starts_stream(&self) -> bool {
-        !self.header_emitted && self.core.enqueued_stable_len == 0
+        self.emitted_cells == 0 && self.core.enqueued_stable_len == 0
     }
 
     #[inline]
     pub(crate) fn has_live_tail(&self) -> bool {
         self.core.has_tail()
+    }
+
+    /// Includes the final fragment, if any, after `finalize`.
+    pub(crate) fn emitted_cells(&self) -> usize {
+        self.emitted_cells
+    }
+
+    /// Include the unterminated line when handing an in-flight answer to another view.
+    pub(crate) fn source_snapshot(&self) -> String {
+        let collector = &self.core.state.collector;
+        format!(
+            "{}{}",
+            collector.committed_source(),
+            collector.pending_source()
+        )
+    }
+
+    /// Completion must repair emitted rows when reference definitions can change earlier blocks.
+    pub(crate) fn needs_scrollback_reflow(&self) -> bool {
+        // Tables are held in full. Consolidation checks all fragments against
+        // the final render before letting the table append to scrollback.
+        let held_table = matches!(
+            self.core.holdback_scanner.state(),
+            TableHoldbackState::Confirmed { .. }
+        );
+        if (self.has_live_tail() && !held_table) || self.core.render.has_reference_link_definition {
+            return true;
+        }
+        if self.core.render_mode == HistoryRenderMode::Raw
+            || self.core.state.collector.pending_source().is_empty()
+        {
+            return false;
+        }
+        let source = self.source_snapshot();
+        pulldown_cmark::Parser::new(&source)
+            .reference_definitions()
+            .iter()
+            .next()
+            .is_some()
     }
 
     pub(crate) fn clear_queue(&mut self) {
@@ -697,12 +750,9 @@ impl StreamController {
         if lines.is_empty() {
             return None;
         }
+        self.emitted_cells += 1;
         Some(Box::new(
-            history_cell::AgentMessageCell::new_hyperlink_lines(lines, {
-                let header_emitted = self.header_emitted;
-                self.header_emitted = true;
-                !header_emitted
-            }),
+            history_cell::AgentMessageCell::new_hyperlink_lines(lines, self.emitted_cells == 1),
         ))
     }
 }
@@ -710,14 +760,19 @@ impl StreamController {
 // PlanStreamController — proposed plan streams
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+pub(crate) struct FinalizedPlan {
+    pub(crate) source: String,
+    pub(crate) emitted_cells: usize,
+}
+
 /// Controller that streams proposed plan markdown into a styled plan block.
 ///
 /// Wraps [`StreamCore`] and adds plan-specific header, indentation, and
 /// background styling.
 pub(crate) struct PlanStreamController {
     core: StreamCore,
-    header_emitted: bool,
-    top_padding_emitted: bool,
+    emitted_cells: usize,
 }
 
 impl PlanStreamController {
@@ -740,8 +795,7 @@ impl PlanStreamController {
                 render_mode,
                 /*inline_visualization_context*/ None,
             ),
-            header_emitted: false,
-            top_padding_emitted: false,
+            emitted_cells: 0,
         }
     }
 
@@ -751,7 +805,7 @@ impl PlanStreamController {
 
     /// Finalize the active stream. Returns the final cell (if any remaining
     /// lines) plus raw markdown source for consolidation.
-    pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<String>) {
+    pub(crate) fn finalize(&mut self) -> (Option<Box<dyn HistoryCell>>, Option<FinalizedPlan>) {
         let (remaining, source) = self.core.finalize_remaining();
         if source.is_empty() {
             self.core.reset();
@@ -760,7 +814,13 @@ impl PlanStreamController {
 
         let out = self.emit(remaining, /*include_bottom_padding*/ true);
         self.core.reset();
-        (out, Some(source))
+        (
+            out,
+            Some(FinalizedPlan {
+                source,
+                emitted_cells: self.emitted_cells,
+            }),
+        )
     }
 
     pub(crate) fn on_commit_tick(&mut self) -> (Option<Box<dyn HistoryCell>>, bool) {
@@ -799,7 +859,7 @@ impl PlanStreamController {
 
     #[inline]
     pub(crate) fn tail_starts_stream(&self) -> bool {
-        !self.header_emitted && self.core.enqueued_stable_len == 0
+        self.emitted_cells == 0 && self.core.enqueued_stable_len == 0
     }
 
     pub(crate) fn current_tail_display_lines(&self) -> Vec<HyperlinkLine> {
@@ -836,14 +896,12 @@ impl PlanStreamController {
             return None;
         }
 
-        let is_stream_continuation = self.header_emitted;
         let out_lines = self.render_display_lines(lines, include_bottom_padding);
-        self.header_emitted = true;
-        self.top_padding_emitted = true;
+        self.emitted_cells += 1;
 
         Some(Box::new(history_cell::new_proposed_plan_stream(
             out_lines,
-            is_stream_continuation,
+            self.emitted_cells > 1,
         )))
     }
 
@@ -853,7 +911,7 @@ impl PlanStreamController {
         include_bottom_padding: bool,
     ) -> Vec<HyperlinkLine> {
         let mut out_lines: Vec<HyperlinkLine> = Vec::with_capacity(/*capacity*/ 4);
-        if !self.header_emitted {
+        if self.emitted_cells == 0 {
             out_lines.push(HyperlinkLine::new(
                 vec!["• ".dim(), "Proposed Plan".bold()].into(),
             ));
@@ -861,7 +919,7 @@ impl PlanStreamController {
         }
 
         let mut plan_lines: Vec<HyperlinkLine> = Vec::with_capacity(/*capacity*/ 4);
-        if !self.top_padding_emitted {
+        if self.emitted_cells == 0 {
             plan_lines.push(HyperlinkLine::new(Line::from(" ")));
         }
         plan_lines.extend(lines);
@@ -872,7 +930,7 @@ impl PlanStreamController {
         let plan_style = proposed_plan_style();
         let plan_lines = prefix_hyperlink_lines(plan_lines, "  ".into(), "  ".into())
             .into_iter()
-            .map(|line| line.style(plan_style))
+            .map(|line| history_cell::style_proposed_plan_line(line, plan_style))
             .collect::<Vec<_>>();
         out_lines.extend(plan_lines);
         out_lines
@@ -1441,6 +1499,65 @@ mod tests {
             "expected pre-table line to commit independently: {committed:?}",
         );
         assert!(idle, "only pre-table content should have been queued");
+
+        ctrl.push(
+            "| first | row |\n\nAfter table.\n\n| Next | Table |\n| --- | --- |\n| second | row |\n",
+        );
+        let (cell, idle) = ctrl.on_commit_tick_batch(usize::MAX);
+        let committed = cell.expect("completed table and prose should enter scrollback");
+        assert!(idle);
+        assert!(ctrl.has_live_tail(), "the later table must stay mutable");
+        insta::assert_debug_snapshot!(
+            "completed_table_scrollback",
+            lines_to_plain_strings(&committed.transcript_lines(u16::MAX)),
+        );
+
+        let context = InlineVisualizationContext::new(&test_cwd(), codex_protocol::ThreadId::new())
+            .expect("visualization context");
+        for (context, definition) in [
+            (None, "[ref]: https://example.com\n"),
+            (Some(context), "[ref]: https://example.com\n"),
+            (None, "[ref]: https://example.com"),
+        ] {
+            let mut ctrl = StreamController::new_with_inline_visualizations(
+                Some(80),
+                &test_cwd(),
+                HistoryRenderMode::Rich,
+                context,
+            );
+            let mut committed = Vec::new();
+            for delta in [
+                "| Key | Value |\n| --- | --- |\n| [A][ref] | row |\n",
+                "\nAfter table.\n\n",
+                definition,
+            ] {
+                ctrl.push(delta);
+                if let (Some(cell), _) = ctrl.on_commit_tick_batch(usize::MAX) {
+                    committed.extend(lines_to_plain_strings(&cell.transcript_lines(u16::MAX)));
+                }
+            }
+            assert!(committed.iter().any(|line| line.contains("[A][ref]")));
+            assert!(
+                !ctrl.has_live_tail(),
+                "the completed table should be released"
+            );
+            assert!(
+                ctrl.needs_scrollback_reflow(),
+                "late definitions must repair scrollback"
+            );
+            let (_, source) = ctrl.finalize();
+            let rendered = render_source(
+                source.as_deref().unwrap(),
+                Some(80),
+                &test_cwd(),
+                HistoryRenderMode::Rich,
+                /*inline_visualization_context*/ None,
+            );
+            insta::assert_debug_snapshot!(
+                "completed_table_reference",
+                lines_to_plain_strings(&visible_lines(rendered))
+            );
+        }
     }
 
     #[test]
@@ -1778,6 +1895,10 @@ mod tests {
                 "live view diverged after delta: {delta:?}"
             );
         }
+        assert!(
+            !ctrl.has_live_tail(),
+            "completed tables and prose should enter scrollback before finalization",
+        );
     }
 
     #[test]
@@ -1863,30 +1984,41 @@ mod tests {
 
     #[test]
     fn finalized_plan_stream_preserves_semantic_url_fragments() {
-        let destination = "https://example.com/a/very/long/path/to/a/table/artifact";
-        let source = format!("| Step | URL |\n| --- | --- |\n| Verify | {destination} |\n");
-        let mut ctrl = PlanStreamController::new(
-            /*width*/ Some(32),
-            &test_cwd(),
-            HistoryRenderMode::Rich,
+        crate::terminal_palette::with_test_default_colors(
+            crate::terminal_probe::DefaultColors {
+                fg: (30, 30, 30),
+                bg: (255, 255, 255),
+            },
+            || {
+                let destination = "https://example.com/a/very/long/path/to/a/table/artifact";
+                let source = format!(
+                    "# Plan\n\n> Quote\n\n| Step | URL |\n| --- | --- |\n| Verify | {destination} |\n"
+                );
+                let mut ctrl = PlanStreamController::new(
+                    /*width*/ Some(32),
+                    &test_cwd(),
+                    HistoryRenderMode::Rich,
+                );
+                ctrl.push(&source);
+
+                let (cell, _) = ctrl.finalize();
+                let lines = cell
+                    .expect("final plan stream table cell")
+                    .display_hyperlink_lines(/*width*/ 32);
+                insta::assert_debug_snapshot!(lines);
+                let linked_rows = lines
+                    .iter()
+                    .filter(|line| !line.hyperlinks.is_empty())
+                    .collect::<Vec<_>>();
+
+                assert!(linked_rows.len() > 1);
+                assert!(linked_rows.iter().all(|line| {
+                    line.hyperlinks
+                        .iter()
+                        .all(|link| link.destination == destination)
+                }));
+            },
         );
-        ctrl.push(&source);
-
-        let (cell, _) = ctrl.finalize();
-        let lines = cell
-            .expect("final plan stream table cell")
-            .display_hyperlink_lines(/*width*/ 32);
-        let linked_rows = lines
-            .iter()
-            .filter(|line| !line.hyperlinks.is_empty())
-            .collect::<Vec<_>>();
-
-        assert!(linked_rows.len() > 1);
-        assert!(linked_rows.iter().all(|line| {
-            line.hyperlinks
-                .iter()
-                .all(|link| link.destination == destination)
-        }));
     }
 
     #[test]
@@ -1948,14 +2080,15 @@ mod tests {
 
     #[test]
     fn table_holdback_state_treats_indented_fence_text_as_plain_content() {
-        let source = "    ```sh\n| Key | Description |\n| --- | --- |\n";
-        assert!(
-            matches!(
-                table_holdback_state(source),
-                TableHoldbackState::Confirmed { .. }
-            ),
-            "indented fence-like text should not open a fence and should not block table detection",
-        );
+        for prefix in ["    ```sh\n", "\t```sh\n"] {
+            let source = format!("{prefix}| Key | Description |\n| --- | --- |\n");
+            assert_eq!(
+                table_holdback_state(&source),
+                TableHoldbackState::Confirmed {
+                    table_start: prefix.len()
+                }
+            );
+        }
     }
 
     #[test]
@@ -1984,7 +2117,7 @@ mod tests {
         let mut source = String::new();
         for chunk in chunks {
             source.push_str(chunk);
-            scanner.push_source_chunk(chunk);
+            scanner.scan(&source, /*completed_source_len*/ 0);
             assert_eq!(
                 scanner.state(),
                 table_holdback_state(&source),
@@ -1996,12 +2129,15 @@ mod tests {
     #[test]
     fn incremental_holdback_detects_header_delimiter_across_chunk_boundary() {
         let mut scanner = TableHoldbackScanner::new();
-        scanner.push_source_chunk("| A | B |\n");
+        scanner.scan("| A | B |\n", /*completed_source_len*/ 0);
         assert_eq!(
             scanner.state(),
             TableHoldbackState::PendingHeader { header_start: 0 }
         );
-        scanner.push_source_chunk("| --- | --- |\n");
+        scanner.scan(
+            "| A | B |\n| --- | --- |\n",
+            /*completed_source_len*/ 0,
+        );
         assert_eq!(
             scanner.state(),
             TableHoldbackState::Confirmed { table_start: 0 }

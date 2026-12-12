@@ -43,7 +43,7 @@ from pathlib import Path
 # workflow-neutralisation commit).  Mirrors ratified decision 5: the three
 # workflow_call-only upstream files ore-ci reuses; repo-checks.yml is NOT
 # allowed (its checks are invoked as plain script steps instead).
-DEFAULT_ALLOW = ["blob-size-policy.yml", "cargo-deny.yml", "codespell.yml"]
+DEFAULT_ALLOW = ["cargo-deny.yml", "codespell.yml"]
 
 SAFE_ON_KEYS = {"workflow_call", "workflow_dispatch"}
 UPSTREAM_TAG_PREFIXES = ("rust-v", "codex-zsh-v", "rusty-v8-v", "python-v")
@@ -57,8 +57,6 @@ FORBIDDEN_LITERALS = (
     "DEV_WEBSITE_VERCEL_DEPLOY_HOOK_URL",
 )
 FORBIDDEN_PREFIXES = ("CODEX_R2_", "AKV_", "AZURE_ARTIFACT_SIGNING_")
-# blob-size-policy.yml legitimately uses the public openai/fence action.
-FENCE_CARVEOUT = ("blob-size-policy.yml", "openai/fence@")
 
 ON_KEY_RE = re.compile(r'^(?:"on"|\'on\'|on):(.*)$')
 
@@ -404,8 +402,6 @@ def main(argv: list[str] | None = None) -> int:
                     f"{p.name}: references upstream-only secret family {pref}*"
                 )
         for m in re.finditer(r"uses:\s*(openai/\S+)", text):
-            if p.name == FENCE_CARVEOUT[0] and m.group(1).startswith(FENCE_CARVEOUT[1]):
-                continue  # openai/fence is a public, pinned lint action
             rep.fails.append(f"{p.name}: uses upstream-org action {m.group(1)}")
         if p.name.startswith("ore-") and re.search(r"secrets:\s*inherit\b", text):
             rep.fails.append(

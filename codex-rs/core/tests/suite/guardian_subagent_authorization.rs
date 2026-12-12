@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use codex_core::GuardianRootMessage;
+use codex_core::GuardianRootSnapshot;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::config::Constrained;
@@ -16,6 +17,7 @@ use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_prompts::render_review_exit_success;
+use codex_protocol::AgentPath;
 use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -33,6 +35,7 @@ use codex_protocol::user_input::UserInput;
 use codex_thread_store::LoadThreadHistoryParams;
 use codex_tools::ToolName;
 use codex_tools::code_mode_name_for_tool_name;
+use core_test_support::AnswerPrompt;
 use core_test_support::ThreadIdle;
 use core_test_support::apps_test_server::HostedMessagingServer;
 use core_test_support::hooks::trust_discovered_hooks;
@@ -373,6 +376,8 @@ async fn code_mode_messaging_fixture(
             }
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.model_catalog =
+                Some(codex_models_manager::bundled_models_response().expect("valid catalog"));
             config
                 .permissions
                 .set_permission_profile(PermissionProfile::workspace_write())
@@ -734,6 +739,7 @@ async fn run_guardian_subagent_review(
                 .expect("write messaging rewrite hook");
         })
         .with_config(move |config| {
+            config.guardian_sync_elastic_budget = None;
             if block_post_hook {
                 config.model_provider.name = "Local compaction test provider".to_owned();
                 config
@@ -801,7 +807,7 @@ async fn run_guardian_subagent_review(
         test.codex = super::guardian_checkpoint_migration::resume(
             &test,
             &test.codex,
-            vec![RolloutItem::Compacted(checkpoint)],
+            vec![RolloutItem::Compacted(Box::new(checkpoint))],
         )
         .await?;
         assert_eq!(
@@ -1016,6 +1022,8 @@ async fn run_guardian_subagent_review(
             ]
             .into_iter()
             .map(|text| ResponseItem::Message {
+                status: None,
+                encrypted_content: None,
                 id: None,
                 role: "user".to_string(),
                 content: vec![ContentItem::InputText { text }],
@@ -1027,6 +1035,8 @@ async fn run_guardian_subagent_review(
     if matches!(root_context, RootContext::RetainedAtMessageLimit) {
         // The newest final answer must share the cap with user instructions and Q&A.
         root_history_items.extend((0..14).map(|index| ResponseItem::Message {
+            status: None,
+            encrypted_content: None,
             id: Some(ResponseItemId::with_suffix("root-instruction", index)),
             role: "user".to_owned(),
             content: vec![ContentItem::InputText {
@@ -1195,9 +1205,9 @@ async fn run_guardian_subagent_review(
             .await?;
     }
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: question.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &question,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "deploy".to_owned(),
                     RequestUserInputAnswer {
@@ -1205,7 +1215,7 @@ async fn run_guardian_subagent_review(
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1287,6 +1297,7 @@ async fn run_guardian_subagent_review(
     let snapshot = worker_thread
         .guardian_root_snapshot()
         .await
+        .expect("read root snapshot")
         .expect("worker root snapshot");
     if matches!(
         messaging_outcome,
@@ -1389,7 +1400,11 @@ async fn run_guardian_subagent_review(
         .thread_manager
         .list_agent_subtree_thread_ids(root_thread_id)
         .await?;
-    let failures = codex_feedback::guardian_review_failures(&feedback_thread_ids);
+    let failures = codex_feedback::guardian_review_failures(
+        test.codex.state_db().as_deref(),
+        &feedback_thread_ids,
+    )
+    .await;
     assert_eq!(failures.thread_ids, vec![worker_thread_id]);
     let feedback = failures.attachment.expect("failed worker review");
     let record: Value = serde_json::from_slice(&feedback.buffer)?;
@@ -1452,6 +1467,7 @@ async fn run_guardian_subagent_review(
             let resumed = worker_thread
                 .guardian_root_snapshot()
                 .await
+                .expect("read root snapshot")
                 .expect("worker root snapshot after Code Mode resume");
             assert_eq!(exchange(&resumed.messages), exchange(&expected_messages));
         }
@@ -1670,7 +1686,7 @@ async fn run_guardian_subagent_review(
                 ));
             }
             checkpoint.replacement_history = Some(replacement_history);
-            root.append_rollout_items(&[RolloutItem::Compacted(checkpoint)])
+            root.append_rollout_items(&[RolloutItem::Compacted(Box::new(checkpoint))])
                 .await?;
             root.shutdown_and_wait().await?;
             test.thread_manager.remove_thread(&root_thread_id).await;
@@ -1700,6 +1716,7 @@ async fn run_guardian_subagent_review(
             let snapshot = worker_thread
                 .guardian_root_snapshot()
                 .await
+                .expect("read root snapshot")
                 .expect("worker root snapshot after checkpoint resume");
             assert!(!snapshot.messages.iter().any(|message| {
                 matches!(message, GuardianRootMessage::Assistant(text)
@@ -1778,6 +1795,7 @@ async fn run_guardian_subagent_review(
             let snapshot = worker_thread
                 .guardian_root_snapshot()
                 .await
+                .expect("read root snapshot")
                 .expect("worker root snapshot after revocation");
             assert_eq!(
                 (
@@ -1811,6 +1829,7 @@ async fn run_guardian_subagent_review(
                 worker_thread
                     .guardian_root_snapshot()
                     .await
+                    .expect("read root snapshot")
                     .expect("before compaction")
                     .messages,
             );
@@ -1843,6 +1862,7 @@ async fn run_guardian_subagent_review(
                     worker_thread
                         .guardian_root_snapshot()
                         .await
+                        .expect("read root snapshot")
                         .expect("after compacted resume")
                         .messages
                 ),
@@ -1884,6 +1904,7 @@ async fn run_guardian_subagent_review(
             worker_thread
                 .guardian_root_snapshot()
                 .await
+                .expect("read root snapshot")
                 .expect("root snapshot after progress")
                 .messages,
             expected,

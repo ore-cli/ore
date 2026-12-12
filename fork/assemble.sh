@@ -561,6 +561,21 @@ git format-patch --stdout "$TAG_COMMIT..$SERIES_HEAD" >"$OUT_DIR/series.patch"
 
 # ------------------------------------------------------- 3. generated passes
 
+# Every pass builds the ASSEMBLED tree, so it must use the toolchain that tree
+# pins. The one read above is the caller's checkout -- delta, still on the old
+# base -- and an upstream toolchain bump between the two tags then fails the
+# build on APIs the older compiler lacks (rust-v0.177.0 needs 1.99.1's
+# VecDeque::retain_back; delta at rust-v0.161.0 pins 1.95.0).
+_wt_toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$WORKTREE/codex-rs/rust-toolchain.toml")
+if [[ -n "$_wt_toolchain" && "$_wt_toolchain" != "$TOOLCHAIN" ]]; then
+  info "toolchain: the assembled tree pins $_wt_toolchain (caller pins $TOOLCHAIN)"
+  TOOLCHAIN=$_wt_toolchain
+fi
+if ! rustup run "$TOOLCHAIN" rustc --version >/dev/null 2>&1; then
+  rustup toolchain install "$TOOLCHAIN" --profile minimal --component rustfmt,clippy \
+    || fail_pass "toolchain: cannot install the assembled tree's toolchain $TOOLCHAIN"
+fi
+
 # Each pass opens a header, appends its own stdout under it, and closes with
 # the tree delta it produced (staged snapshots compared, so untracked and
 # renamed files are included and passes don't blur together).
@@ -757,7 +772,12 @@ if [[ "$SKIP_HEAVY" -eq 0 ]]; then
     "$WORKTREE/fork/regen-in-container.sh" "$WORKTREE" "$regen_log" "$regen_filter" \
       || regen_rc=$?
   else
-  for regen_pkg in codex-tui codex-core codex-cli; do
+  regen_pkgs=(codex-tui codex-core codex-cli)
+  # rust-v0.162.0+: codex-exec-server-cli's help snapshot renders the same
+  # rebranded clap docs as codex-cli's ("this version of Ore"). Absent at
+  # older bases, where naming it would fail the build.
+  [[ -d "$WORKTREE/codex-rs/exec-server-cli" ]] && regen_pkgs+=(codex-exec-server-cli)
+  for regen_pkg in "${regen_pkgs[@]}"; do
     pkg_rc=0
     ( cd "$WORKTREE/codex-rs" && INSTA_UPDATE=always RUST_MIN_STACK=8388608 \
         cargo "+$TOOLCHAIN" nextest run -p "$regen_pkg" "${regen_args[@]}" ) \

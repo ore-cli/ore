@@ -3,6 +3,7 @@
 use super::*;
 use core_test_support::apps_test_server::configure_search_capable_model;
 use pretty_assertions::assert_eq;
+use test_case::test_case;
 
 fn compact_response() -> String {
     sse(vec![
@@ -12,6 +13,68 @@ fn compact_response() -> String {
         }),
         responses::ev_completed("compact"),
     ])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_compact_v2_trims_aggregate_audio_before_summarizing() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let harness = TestCodexHarness::with_auto_env_builder(
+        test_codex()
+            .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+            .with_model_info_override("gpt-5.5", |model| {
+                model.input_modalities.push(InputModality::Audio);
+            }),
+    )
+    .await?;
+    let message: ResponseItem = serde_json::from_value(json!({
+        "type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Two recordings"},
+            {"type": "input_audio", "file_id": "older"},
+            {"type": "input_audio", "file_id": "newer"}
+        ]
+    }))?;
+    let codex = harness
+        .test()
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            initial_history: InitialHistory::Forked(vec![RolloutItem::ResponseItem(
+                message.into(),
+            )]),
+            ..StartThreadOptions::new(harness.test().config.clone())
+        })
+        .await?
+        .thread;
+    let mock = responses::mount_response_sequence(
+        harness.server(),
+        vec![
+            wiremock::ResponseTemplate::new(404)
+                .set_body_string("Invalid input: Unknown `file_id` in input content."),
+            responses::sse_response(compact_response()),
+            responses::sse_response(sse(vec![responses::ev_completed("after")])),
+        ],
+    )
+    .await;
+    codex.submit(Op::Compact).await?;
+    wait_for_turn_complete(&codex).await;
+    codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "What did you hear?".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_turn_complete(&codex).await;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    for (index, (request, id)) in requests.iter().zip(["newer", "older", "older"]).enumerate() {
+        assert_eq!(request.message_input_audio_file_ids("user"), [id]);
+        assert!(request.body_contains_text("Two recordings"));
+        assert_eq!(
+            request.inputs_of_type("compaction_trigger").len(),
+            usize::from(index < 2)
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -50,9 +113,7 @@ async fn remote_compact_v2_token_estimate_ignores_message_bookkeeping_and_json_e
             .test()
             .thread_manager
             .start_thread(StartThreadOptions {
-                environments: Some(vec![
-                    harness.test().executor_environment().selection().clone(),
-                ]),
+                environments: Some(vec![harness.test().executor_environment().request()]),
                 ..StartThreadOptions::new(harness.test().config.clone())
             })
             .await?
@@ -141,15 +202,21 @@ async fn remote_compact_v2_trims_tool_search_output_to_empty_tools_array() -> Re
     Ok(())
 }
 
+#[test_case(false; "request_instructions")]
+#[test_case(true; "recorded_instructions")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_compact_v2_trim_estimate_uses_session_base_instructions() -> Result<()> {
+async fn remote_compact_v2_trim_estimate_uses_session_base_instructions(
+    incremental_tools: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let short_instructions = "session base instructions";
-    let long_instructions = format!("{short_instructions} {}", "x".repeat(24_000));
+    let medium_instructions = format!("{short_instructions} {}", "x".repeat(16_000));
+    let long_instructions = format!("{short_instructions} {}", "x".repeat(40_000));
     let trailing_output = "x".repeat(12_000);
     for (instructions, expected_output) in [
         (short_instructions, trailing_output.as_str()),
+        (medium_instructions.as_str(), trailing_output.as_str()),
         (
             long_instructions.as_str(),
             CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
@@ -158,11 +225,20 @@ async fn remote_compact_v2_trim_estimate_uses_session_base_instructions() -> Res
         let harness = TestCodexHarness::with_builder(
             test_codex()
                 .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+                .with_model_info_override("gpt-5.4", move |model| {
+                    model.use_responses_lite = incremental_tools;
+                })
                 .with_config({
                     let instructions = instructions.to_string();
                     move |config| {
-                        config.model_context_window = Some(8_000);
+                        config.model_context_window = Some(12_000);
                         config.base_instructions = Some(instructions);
+                        if incremental_tools {
+                            config
+                                .features
+                                .enable(Feature::IncrementalTools)
+                                .expect("enable incremental tools");
+                        }
                     }
                 }),
         )

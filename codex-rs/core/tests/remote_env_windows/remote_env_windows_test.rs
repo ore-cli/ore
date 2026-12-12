@@ -41,7 +41,8 @@ async fn windows_exec_server_runs_with_native_shell_and_cwd() -> Result<()> {
     const VERIFY_COMMAND: &str = r#"$path = Join-Path (Get-Location) 'codex-apply-patch-smoke.txt'; if (-not (Test-Path $path)) { exit 1 }; if ([IO.File]::ReadAllText($path) -ne "patched through unified exec`n") { exit 2 }; Remove-Item $path"#;
 
     WineExecServer
-        .scope(|exec_server_url, _wine_prefix| async move {
+        .scope(|exec_server_url, wine_prefix| async move {
+            std::fs::create_dir_all(wine_prefix.join("drive_c/codex-home/apply-patch-smoke/nested"))?;
             let server = start_mock_server().await;
             let arguments = serde_json::to_string(&json!({
                 "cmd": COMMAND,
@@ -105,6 +106,7 @@ async fn windows_exec_server_runs_with_native_shell_and_cwd() -> Result<()> {
                 vec![{
                     let cwd = PathUri::parse("file:///C:/codex-home")?;
                     TurnEnvironmentSelection {
+                        selected_capability_roots: Default::default(),
                         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                         cwd: cwd.clone(),
                         workspace_roots: vec![cwd],
@@ -118,7 +120,7 @@ async fn windows_exec_server_runs_with_native_shell_and_cwd() -> Result<()> {
                         text: "run the Windows smoke command".to_string(),
                         text_elements: Vec::new(),
                     }]).with_thread_settings(ThreadSettingsOverrides {
-                        environments: Some(environments),
+                        environments: Some(environments.into_requests()),
                         approval_policy: Some(AskForApproval::Never),
                         sandbox_policy: Some(sandbox_policy),
                         permission_profile,

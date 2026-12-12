@@ -29,8 +29,8 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
-use codex_protocol::protocol::TurnEnvironmentSelection;
-use codex_protocol::protocol::TurnEnvironmentSelections;
+use codex_protocol::protocol::TurnEnvironmentRequest;
+use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
@@ -40,6 +40,7 @@ use codex_thread_store::PrepareForkParams;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
 use codex_utils_string::approx_bytes_for_tokens;
+use core_test_support::AnswerPrompt;
 use core_test_support::PathBufExt;
 use core_test_support::create_directory_symlink;
 use core_test_support::load_default_config_for_test;
@@ -1030,13 +1031,13 @@ async fn tightening_environment_read_permissions_invalidates_cached_project_inst
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn loads_user_instructions_without_a_primary_environment() -> Result<()> {
+async fn loads_user_instructions_without_a_default_environment() -> Result<()> {
     let server = start_mock_server().await;
     let response_mock = mount_sse_once(
         &server,
         sse(vec![
-            ev_response_created("no-primary-environment-response"),
-            ev_completed("no-primary-environment-response"),
+            ev_response_created("no-default-environment-response"),
+            ev_completed("no-default-environment-response"),
         ]),
     )
     .await;
@@ -1143,7 +1144,7 @@ impl ThreadInstructionsFixture {
         let thread = test
             .thread_manager
             .start_thread(StartThreadOptions {
-                environments: Some(vec![test.executor_environment().selection().clone()]),
+                environments: Some(vec![test.executor_environment().request()]),
                 thread_instructions_provider: Some(provider.clone()),
                 ..StartThreadOptions::new(test.config.clone())
             })
@@ -1168,6 +1169,14 @@ async fn thread_provider_composes_and_clears_only_its_instructions() -> Result<(
     )
     .await;
     let fixture = ThreadInstructionsFixture::new(&server).await?;
+    let warning = core_test_support::wait_for_event_match(&fixture.thread, |event| match event {
+        EventMsg::Warning(warning) if warning.message.contains("project_doc_max_bytes") => {
+            Some(warning.message.clone())
+        }
+        _ => None,
+    })
+    .await;
+    insta::assert_snapshot!(warning, @"Combined user instructions use 86 bytes, above the 20-byte `project_doc_max_bytes` setting. The total includes global and thread instructions. The limit applies only to project files.");
     let sources = vec![
         PathUri::from_abs_path(&fixture.test.config.codex_home.join(GLOBAL_AGENTS_FILENAME)),
         fixture.test.workspace_path_uri(GLOBAL_AGENTS_FILENAME)?,
@@ -1279,9 +1288,9 @@ async fn thread_provider_refreshes_at_the_next_step_of_an_active_turn() -> Resul
     }));
     fixture
         .thread
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1289,7 +1298,7 @@ async fn thread_provider_refreshes_at_the_next_step_of_an_active_turn() -> Resul
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&fixture.thread, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1337,9 +1346,8 @@ async fn isolated_guardian_keeps_applied_thread_instructions() -> Result<()> {
     let parent = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(test.codex.environment_selections().await),
             thread_instructions_provider: Some(provider.clone()),
-            ..StartThreadOptions::new(test.config.clone())
+            ..test.start_thread_options().await
         })
         .await?;
     // Publish an update after the parent captured its instructions, before it starts Guardian.
@@ -1408,9 +1416,7 @@ async fn thread_provider_enforces_its_own_limit_before_startup_and_sampling() ->
         .test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(vec![
-                fixture.test.executor_environment().selection().clone(),
-            ]),
+            environments: Some(vec![fixture.test.executor_environment().request()]),
             thread_instructions_provider: Some(Arc::new(RecordingThreadInstructionsProvider::new(
                 Some(oversized.clone()),
             ))),
@@ -1477,7 +1483,7 @@ async fn thread_provider_enforces_its_own_limit_before_startup_and_sampling() ->
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     fixture.test.config.cwd.clone(),
                     Vec::new(),
                 )),
@@ -1607,7 +1613,11 @@ async fn fork_preserves_thread_instructions(
                 })
                 .await?;
             test.thread_manager
-                .fork_prepared_thread(options, prepared)
+                .fork_prepared_thread(
+                    options,
+                    prepared,
+                    codex_thread_store::InheritedHistoryVisibility::Full,
+                )
                 .await?
         }
     };
@@ -1892,13 +1902,13 @@ async fn multi_environment_project_instructions_share_one_byte_budget() -> Resul
         .thread_manager
         .start_thread(StartThreadOptions {
             environments: Some(vec![
-                TurnEnvironmentSelection {
+                TurnEnvironmentRequest {
                     environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                     cwd: test.executor_environment().selection().cwd.clone(),
                     workspace_roots: vec![test.executor_environment().selection().cwd.clone()],
                     config: EnvironmentConfigState::FromThread,
                 },
-                TurnEnvironmentSelection {
+                TurnEnvironmentRequest {
                     environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
                     cwd: PathUri::from_host_native_path(local_root.path())?,
                     workspace_roots: vec![PathUri::from_host_native_path(local_root.path())?],
@@ -1912,12 +1922,12 @@ async fn multi_environment_project_instructions_share_one_byte_budget() -> Resul
     submit_thread_turn(&thread.thread, "inspect the shared AGENTS.md budget").await?;
 
     let contents = format!(
-        "for `{REMOTE_ENVIRONMENT_ID}` with root {}\n\nABCDE\n\nfor `{LOCAL_ENVIRONMENT_ID}` with root {}\n\nVW",
+        "for `{LOCAL_ENVIRONMENT_ID}` with root {}\n\nVWXYZ\n\nfor `{REMOTE_ENVIRONMENT_ID}` with root {}\n\nAB",
+        local_root.path().display(),
         test.executor_environment()
             .selection()
             .cwd
             .inferred_native_path_string(),
-        local_root.path().display(),
     );
     let expected =
         format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{contents}\n</INSTRUCTIONS>");
@@ -1976,13 +1986,13 @@ async fn multi_environment_thread_refreshes_global_and_keeps_repository_snapshot
         .thread_manager
         .start_thread(StartThreadOptions {
             environments: Some(vec![
-                TurnEnvironmentSelection {
+                TurnEnvironmentRequest {
                     environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                     cwd: test.executor_environment().selection().cwd.clone(),
                     workspace_roots: vec![test.executor_environment().selection().cwd.clone()],
                     config: EnvironmentConfigState::FromThread,
                 },
-                TurnEnvironmentSelection {
+                TurnEnvironmentRequest {
                     environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
                     cwd: PathUri::from_host_native_path(local_root.path())?,
                     workspace_roots: vec![PathUri::from_host_native_path(local_root.path())?],
@@ -1997,8 +2007,8 @@ async fn multi_environment_thread_refreshes_global_and_keeps_repository_snapshot
         thread.thread.instruction_sources().await,
         vec![
             PathUri::from_abs_path(&global_source),
-            executor_path_uri(&remote_source)?,
             PathUri::from_host_native_path(&local_source)?,
+            executor_path_uri(&remote_source)?,
         ]
     );
 
@@ -2024,12 +2034,12 @@ async fn multi_environment_thread_refreshes_global_and_keeps_repository_snapshot
     submit_thread_turn(&thread.thread, "second multi-environment turn").await?;
 
     let contents = format!(
-        "{GLOBAL_INSTRUCTIONS}\n\nfor `{REMOTE_ENVIRONMENT_ID}` with root {}\n\nremote project instructions\n\nfor `{LOCAL_ENVIRONMENT_ID}` with root {}\n\nlocal project instructions",
+        "{GLOBAL_INSTRUCTIONS}\n\nfor `{LOCAL_ENVIRONMENT_ID}` with root {}\n\nlocal project instructions\n\nfor `{REMOTE_ENVIRONMENT_ID}` with root {}\n\nremote project instructions",
+        local_root.path().display(),
         test.executor_environment()
             .selection()
             .cwd
             .inferred_native_path_string(),
-        local_root.path().display(),
     );
     let expected =
         format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{contents}\n</INSTRUCTIONS>");
@@ -2049,8 +2059,8 @@ async fn multi_environment_thread_refreshes_global_and_keeps_repository_snapshot
         thread.thread.instruction_sources().await,
         vec![
             PathUri::from_abs_path(&new_global_source),
-            executor_path_uri(&remote_source)?,
             PathUri::from_host_native_path(&local_source)?,
+            executor_path_uri(&remote_source)?,
         ]
     );
 
@@ -2367,7 +2377,9 @@ async fn fork_injects_changed_agents_md_once() -> Result<()> {
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 4);
     let parent_input = requests[0].input();
-    let fork_input = requests[1].input();
+    let mut fork_input = requests[1].input();
+    // The request prefix has a thread-scoped ID; retained history IDs stay unchanged.
+    fork_input[0]["id"] = parent_input[0]["id"].clone();
     assert_eq!(
         fork_input.get(..parent_input.len()),
         Some(parent_input.as_slice()),
@@ -2553,7 +2565,9 @@ async fn run_subagent_global_instruction_case(fork_context: bool) -> Result<()> 
     );
     if fork_context {
         let seed_input = seed_request.input();
-        let child_input = child_request.input();
+        let mut child_input = child_request.input();
+        // The request prefix has a thread-scoped ID; retained history IDs stay unchanged.
+        child_input[0]["id"] = seed_input[0]["id"].clone();
         assert_eq!(
             child_input.get(..seed_input.len()),
             Some(seed_input.as_slice()),

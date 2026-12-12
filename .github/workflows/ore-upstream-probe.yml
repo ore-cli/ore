@@ -55,9 +55,16 @@ jobs:
   probe:
     name: probe
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     permissions:
       contents: read
+    # ore-ci's test-job build limits, so a probe of a large crate at
+    # rust-v0.177.0+ finishes instead of losing its runner: no debug info
+    # (disk) and two jobs (memory). See ore-ci.yml's test job.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       # Every input reaches the shell through env, never through ${{ }}
       # interpolation into a script body, and the tag is shape-checked against the
@@ -92,12 +99,30 @@ jobs:
       #     error: failed to run custom build command for `codex-bwrap`
       #
       # A probe that cannot build reports nothing, which is honest and useless.
+      #
+      # The same reasoning reaches past the build to the environment ore-ci's
+      # tests run in: bubblewrap, unprivileged user namespaces and DotSlash, as
+      # ore-ci's test job sets them up. Without them the Linux sandbox tests
+      # skip themselves here ("skipping sandbox test") and report a pass ore-ci
+      # never sees, and dotslash-backed helpers fail for a reason it never meets.
       - name: Install the system libraries the workspace needs
         run: |
           set -euo pipefail
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            pkg-config libcap-dev
+            pkg-config libcap-dev bubblewrap
+
+      - name: Enable unprivileged user namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.unprivileged_userns_clone=1
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - uses: facebook/install-dotslash@1e4e7b3e07eaca387acb98f1d4720e0bee8dbb6a # v2
+      - name: Make DotSlash available in PATH
+        run: sudo cp "$(command -v dotslash)" /usr/local/bin/
 
       - name: Install the pinned Rust toolchain
         working-directory: upstream
@@ -143,6 +168,10 @@ jobs:
         env:
           FILTER: ${{ inputs.filter }}
           PACKAGES: ${{ inputs.packages }}
+          # As ore-ci's test step sets it. Without it, five core tests at
+          # rust-v0.177.0 overflowed the stack here and reported red -- a
+          # verdict about this probe, not about the tests ore-ci runs.
+          RUST_MIN_STACK: "8388608"
         run: |
           set -uo pipefail
           # Naming packages keeps the build small AND sidesteps codex-voice-host,

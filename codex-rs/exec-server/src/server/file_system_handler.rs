@@ -26,9 +26,10 @@ use crate::protocol::FsCopyParams;
 use crate::protocol::FsCopyResponse;
 use crate::protocol::FsCreateDirectoryParams;
 use crate::protocol::FsCreateDirectoryResponse;
+use crate::protocol::FsGetMetadataBatchParams;
+use crate::protocol::FsGetMetadataBatchResponse;
 use crate::protocol::FsGetMetadataParams;
 use crate::protocol::FsGetMetadataResponse;
-use crate::protocol::FsOpenMode;
 use crate::protocol::FsOpenParams;
 use crate::protocol::FsOpenResponse;
 use crate::protocol::FsReadBlockParams;
@@ -70,7 +71,7 @@ impl FileSystemHandler {
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.file_handles.close_all().await;
+        self.file_handles.close_all();
     }
 
     pub(crate) async fn discover_capability_roots(
@@ -125,20 +126,13 @@ impl FileSystemHandler {
         params: FsOpenParams,
     ) -> Result<FsOpenResponse, JSONRPCErrorError> {
         validate_file_handle_id(&params.handle_id)?;
-        // TODO(anp): Enable replacement opens when writable file streams are implemented.
-        if params.mode == FsOpenMode::Replace {
-            return Err(invalid_request(
-                "exec-server does not support writable file streams".to_string(),
-            ));
-        }
-        let file = self
-            .file_system
-            .open_file_for_read(&params.path, params.sandbox.as_ref())
-            .await
-            .map_err(map_fs_error)?;
         let handle_id = self
             .file_handles
-            .open(params.handle_id, file)
+            .open(
+                params.handle_id,
+                self.file_system
+                    .open_file(&params.path, params.mode, params.sandbox.as_ref()),
+            )
             .await
             .map_err(map_fs_error)?;
         Ok(FsOpenResponse { handle_id })
@@ -165,10 +159,11 @@ impl FileSystemHandler {
         params: FsWriteBlockParams,
     ) -> Result<FsWriteBlockResponse, JSONRPCErrorError> {
         validate_file_handle_id(&params.handle_id)?;
-        // TODO(anp): Implement positional writes before advertising writable file streams.
-        Err(invalid_request(
-            "exec-server does not support writable file streams".to_string(),
-        ))
+        self.file_handles
+            .write_block(&params.handle_id, params.offset, params.chunk.into_inner())
+            .await
+            .map_err(map_fs_error)?;
+        Ok(FsWriteBlockResponse {})
     }
 
     pub(crate) async fn close(
@@ -176,7 +171,7 @@ impl FileSystemHandler {
         params: FsCloseParams,
     ) -> Result<FsCloseResponse, JSONRPCErrorError> {
         validate_file_handle_id(&params.handle_id)?;
-        self.file_handles.close(&params.handle_id).await;
+        self.file_handles.close(&params.handle_id);
         Ok(FsCloseResponse {})
     }
 
@@ -240,6 +235,38 @@ impl FileSystemHandler {
             .await
             .map_err(map_fs_error)?;
         Ok(FsCreateDirectoryResponse {})
+    }
+
+    pub(crate) async fn get_metadata_batch(
+        &self,
+        params: FsGetMetadataBatchParams,
+    ) -> Result<FsGetMetadataBatchResponse, JSONRPCErrorError> {
+        if !codex_file_system::metadata_batch_fits(&params.paths) {
+            return Err(invalid_request(
+                "metadata batch exceeds size limit".to_string(),
+            ));
+        }
+        let options = GetMetadataOptions {
+            follow_symlinks: params.follow_symlinks.unwrap_or(true),
+        };
+        let results = match self
+            .file_system
+            .get_metadata_batch(&params.paths, options, params.sandbox.as_ref())
+            .await
+        {
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                codex_file_system::resolve_metadata_batch(
+                    &self.file_system,
+                    &params.paths,
+                    options,
+                    params.sandbox.as_ref(),
+                )
+                .await
+            }
+            result => result,
+        }
+        .map_err(map_fs_error)?;
+        Ok(crate::fs_helper::encode_metadata_batch(results))
     }
 
     pub(crate) async fn get_metadata(
@@ -358,7 +385,7 @@ impl FileSystemHandler {
 fn validate_file_handle_id(handle_id: &str) -> Result<(), JSONRPCErrorError> {
     if handle_id.len() > MAX_FILE_HANDLE_ID_BYTES {
         return Err(invalid_request(format!(
-            "file read handle ID must not exceed {MAX_FILE_HANDLE_ID_BYTES} bytes"
+            "file handle ID must not exceed {MAX_FILE_HANDLE_ID_BYTES} bytes"
         )));
     }
     Ok(())
@@ -376,15 +403,14 @@ fn map_fs_error(err: io::Error) -> JSONRPCErrorError {
 
 #[cfg(test)]
 mod tests {
-    use codex_protocol::protocol::NetworkAccess;
-    use codex_protocol::protocol::SandboxPolicy;
+    use codex_protocol::models::PermissionProfile;
+    use codex_protocol::permissions::NetworkSandboxPolicy;
     use codex_utils_path_uri::PathUri;
     use pretty_assertions::assert_eq;
 
     use super::*;
     use crate::FileSystemSandboxContext;
     use crate::protocol::FsReadFileParams;
-
     use crate::protocol::FsWriteFileParams;
 
     #[tokio::test]
@@ -397,20 +423,16 @@ mod tests {
         .expect("runtime paths");
         let handler = FileSystemHandler::new(runtime_paths);
         let sandbox_cwd = PathUri::from_host_native_path(temp_dir.path()).expect("tempdir URI");
-        let sandbox_context = |sandbox_policy| {
-            FileSystemSandboxContext::from_legacy_sandbox_policy(
-                sandbox_policy,
-                sandbox_cwd.clone(),
-            )
-            .expect("sandbox context")
+        let sandbox_context = |permissions| {
+            FileSystemSandboxContext::from_permission_profile(permissions, sandbox_cwd.clone())
         };
 
-        for (file_name, sandbox_policy) in [
-            ("danger.txt", SandboxPolicy::DangerFullAccess),
+        for (file_name, permission_profile) in [
+            ("danger.txt", PermissionProfile::Disabled),
             (
                 "external.txt",
-                SandboxPolicy::ExternalSandbox {
-                    network_access: NetworkAccess::Restricted,
+                PermissionProfile::External {
+                    network: NetworkSandboxPolicy::Restricted,
                 },
             ),
         ] {
@@ -422,7 +444,7 @@ mod tests {
                     path: path.clone(),
                     follow_symlinks: None,
                     data_base64: STANDARD.encode("ok"),
-                    sandbox: Some(sandbox_context(sandbox_policy.clone())),
+                    sandbox: Some(sandbox_context(permission_profile.clone())),
                 })
                 .await
                 .expect("write file");
@@ -430,7 +452,7 @@ mod tests {
             let canonicalized = handler
                 .canonicalize(FsCanonicalizeParams {
                     path: path.clone(),
-                    sandbox: Some(sandbox_context(sandbox_policy.clone())),
+                    sandbox: Some(sandbox_context(permission_profile.clone())),
                 })
                 .await
                 .expect("canonicalize file");
@@ -446,7 +468,7 @@ mod tests {
                 .read_file(FsReadFileParams {
                     path,
                     follow_symlinks: None,
-                    sandbox: Some(sandbox_context(sandbox_policy)),
+                    sandbox: Some(sandbox_context(permission_profile)),
                 })
                 .await
                 .expect("read file");

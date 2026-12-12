@@ -2,7 +2,7 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn external_writer_view_quits_with_escape_ctrl_c_or_q() -> Result<()> {
+async fn external_writer_view_quits_with_ctrl_c_or_q() -> Result<()> {
     let (mut app, mut events, _operations) = make_test_app_with_channels().await;
     app.chat_widget.show_external_writer_thread();
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -27,7 +27,6 @@ async fn external_writer_view_quits_with_escape_ctrl_c_or_q() -> Result<()> {
     );
 
     for key in [
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
     ] {
@@ -37,6 +36,42 @@ async fn external_writer_view_quits_with_escape_ctrl_c_or_q() -> Result<()> {
             Ok(AppEvent::Exit(ExitMode::Immediate))
         ));
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_quit_confirms_stopping_a_running_side_conversation() -> Result<()> {
+    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+    let (mut server, mut tui) = prepare_background_exit_test(&app, &mut events, &mut ops).await?;
+    let id = ThreadId::new();
+    app.threads
+        .side_threads
+        .insert(id, SideThreadState::new(ThreadId::new()));
+    app.threads.thread_event_channels.insert(
+        id,
+        ThreadEventChannel::new_with_session(
+            THREAD_EVENT_CHANNEL_CAPACITY,
+            test_thread_session(id, test_path_buf("/tmp/project")),
+            vec![test_turn("side-turn", TurnStatus::InProgress, Vec::new())],
+        ),
+    );
+    assert_matches!(
+        app.handle_event(&mut tui, &mut server, AppEvent::Exit(ExitMode::Immediate))
+            .await?,
+        AppRunControl::Continue
+    );
+    insta::assert_snapshot!(
+        "embedded_exit_running_sessions",
+        render_bottom_popup(&app.chat_widget, /*width*/ 90)
+    );
+    app.chat_widget.handle_key_event(KeyCode::Down.into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    assert_matches!(
+        app.handle_event(&mut tui, &mut server, events.try_recv()?)
+            .await?,
+        AppRunControl::Exit(ExitReason::UserRequested)
+    );
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -131,11 +166,7 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
         )
         .await?;
 
-        assert!(
-            app.chat_widget
-                .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
-                .is_some()
-        );
+        assert!(app.agents_overview_has_focus());
         assert_eq!(
             app.chat_widget.composer_text_with_pending(),
             "Retained draft"
@@ -157,11 +188,6 @@ async fn external_writer_view_respects_remapped_left() -> Result<()> {
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
         };
-        app.chat_widget.remote_connection =
-            crate::status::remote_connection::remote_connection_status_value(
-                &app.app_server_target,
-                /*server_version*/ None,
-            );
         app.chat_widget.apply_keymap_update(config.clone(), &keymap);
         app.keymap = keymap.clone();
         if vim {
@@ -189,11 +215,39 @@ async fn external_writer_view_respects_remapped_left() -> Result<()> {
 }
 
 #[tokio::test]
-async fn daemon_disconnect_exit_summary_includes_reconnect_and_stop_instructions() -> Result<()> {
-    let (mut app, _, _) = make_test_app_with_channels().await;
-    let thread_id = prepare_running_local_daemon(&mut app)?;
+async fn daemon_disconnect_exit_summary_before_and_after_turn_completion() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let thread_id = prepare_local_daemon_thread(&mut app)?;
     app.keymap.agents.stop = vec![crate::key_hint::plain(KeyCode::F(10))];
+    app.chat_widget.insert_str("Hello");
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let pending = app.exit_info(ExitReason::UserRequested);
+    app.chat_widget.handle_server_notification(
+        turn_started_notification(thread_id, "turn-1"),
+        /*replay_kind*/ None,
+    );
     let mut exit_info = app.exit_info(ExitReason::UserRequested);
+    assert_eq!(
+        pending.format_exit_messages(/*color_enabled*/ false),
+        exit_info
+            .clone()
+            .format_exit_messages(/*color_enabled*/ false)
+    );
+    let (rejected, outcome) = tokio::sync::oneshot::channel();
+    app.threads
+        .overview
+        .pending_archives
+        .insert(thread_id, outcome);
+    rejected.send(Err("permission denied".to_string())).unwrap();
+    let pending_id = ThreadId::new();
+    let (_pending, outcome) = tokio::sync::oneshot::channel();
+    app.threads
+        .overview
+        .pending_archives
+        .insert(pending_id, outcome);
+    exit_info.archive_warnings = app
+        .finish_pending_archives(tokio::time::Instant::now())
+        .await;
     exit_info.token_usage = TokenUsage {
         input_tokens: 10,
         output_tokens: 2,
@@ -203,8 +257,41 @@ async fn daemon_disconnect_exit_summary_includes_reconnect_and_stop_instructions
     let output = exit_info
         .format_exit_messages(/*color_enabled*/ false)
         .join("\n")
-        .replace(&thread_id.to_string(), "THREAD_ID");
+        .replace(&thread_id.to_string(), "THREAD_ID")
+        .replace(&pending_id.to_string(), "PENDING_ID");
     assert_snapshot!("daemon_disconnect_exit", output);
+
+    app.chat_widget.handle_server_notification(
+        token_usage_notification(thread_id, "turn-1", /*model_context_window*/ None),
+        /*replay_kind*/ None,
+    );
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(thread_id, "turn-1", TurnStatus::Completed),
+        /*replay_kind*/ None,
+    );
+    let output = app
+        .exit_info(ExitReason::UserRequested)
+        .format_exit_messages(/*color_enabled*/ false)
+        .join("\n")
+        .replace(&thread_id.to_string(), "THREAD_ID");
+    assert_snapshot!(output, @"
+    Disconnected. No turn is running.
+    To reconnect, run:
+      ore resume THREAD_ID
+    Token usage: total=8 input=3 (+ 1 cached) output=5
+    ");
+
+    // Quit before the widget consumes a server-initiated follow-up.
+    app.enqueue_thread_notification(thread_id, turn_started_notification(thread_id, "turn-2"))
+        .await?;
+    let lines = app
+        .exit_info(ExitReason::UserRequested)
+        .format_exit_messages(/*color_enabled*/ false);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("Stop the current turn:"))
+    );
     Ok(())
 }
 
@@ -218,7 +305,7 @@ async fn remote_disconnect_exit_summary_does_not_require_a_local_rollout_or_prin
         },
     };
     let thread_id = ThreadId::from_string("123e4567-e89b-12d3-a456-426614174000").unwrap();
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.chat_widget.handle_thread_session(test_thread_session(
         thread_id,
         test_path_buf("/tmp/project"),
@@ -270,7 +357,7 @@ fn prepare_local_daemon_thread(app: &mut App) -> Result<ThreadId> {
         },
     };
     let thread_id = ThreadId::new();
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.chat_widget.handle_thread_session(test_thread_session(
         thread_id,
         test_path_buf("/tmp/project"),
@@ -377,7 +464,8 @@ async fn run_in_background_detaches_without_interrupting_main_or_side_threads() 
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let parent_thread_id = prepare_running_local_daemon(&mut app)?;
     let side_thread_id = ThreadId::new();
-    app.side_threads
+    app.threads
+        .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));
     let (mut app_server, mut tui) =
         prepare_background_exit_test(&app, &mut app_event_rx, &mut op_rx).await?;
@@ -398,7 +486,7 @@ async fn run_in_background_detaches_without_interrupting_main_or_side_threads() 
     let control = app.handle_event(&mut tui, &mut app_server, event).await?;
 
     assert_matches!(control, AppRunControl::Exit(ExitReason::UserRequested));
-    assert!(app.side_threads.contains_key(&side_thread_id));
+    assert!(app.threads.side_threads.contains_key(&side_thread_id));
     assert!(op_rx.try_recv().is_err());
     assert!(app_event_rx.try_recv().is_err());
     Ok(())
@@ -418,7 +506,7 @@ async fn exit_interrupts_before_requesting_shutdown() -> Result<()> {
         prepare_background_exit_test(&app, &mut app_event_rx, &mut op_rx).await?;
     let started = app_server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
-    app.active_thread_id = Some(thread_id);
+    app.bind_thread_view(Some(thread_id));
     app.chat_widget
         .handle_thread_session(started.session.clone());
     let goal = app_server
@@ -467,7 +555,8 @@ async fn exit_interrupts_before_requesting_shutdown() -> Result<()> {
                 .next_event()
                 .await
                 .expect("app-server event stream should remain open");
-            if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = event
+            if let codex_app_server_client::AppServerEvent::ServerNotification(notification) =
+                event.event
             {
                 match notification.as_ref() {
                     ServerNotification::TurnStarted(notification)
@@ -497,7 +586,7 @@ async fn exit_interrupts_before_requesting_shutdown() -> Result<()> {
     })
     .await
     .expect("shell command should be running before interruption");
-    app.thread_event_channels.insert(
+    app.threads.thread_event_channels.insert(
         thread_id,
         ThreadEventChannel::new_with_session(
             THREAD_EVENT_CHANNEL_CAPACITY,
@@ -551,9 +640,10 @@ async fn daemon_ctrl_c_closes_running_side_thread_and_returns_to_parent() -> Res
     let started = app_server.start_thread(&app.config).await?;
     let parent_thread_id = started.session.thread_id;
     app.primary_thread_id = Some(parent_thread_id);
-    app.side_threads
+    app.threads
+        .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));
-    app.thread_event_channels.insert(
+    app.threads.thread_event_channels.insert(
         parent_thread_id,
         ThreadEventChannel::new_with_session(
             THREAD_EVENT_CHANNEL_CAPACITY,
@@ -565,8 +655,8 @@ async fn daemon_ctrl_c_closes_running_side_thread_and_returns_to_parent() -> Res
     open_running_task_exit_menu(&mut app, &mut tui, &mut app_server).await;
 
     assert!(app.chat_widget.no_modal_or_popup_active());
-    assert_eq!(app.active_thread_id, Some(parent_thread_id));
-    assert!(!app.side_threads.contains_key(&side_thread_id));
+    assert_eq!(app.active_thread_id(), Some(parent_thread_id));
+    assert!(!app.threads.side_threads.contains_key(&side_thread_id));
     assert!(op_rx.try_recv().is_err());
     Ok(())
 }
@@ -576,9 +666,10 @@ async fn daemon_ctrl_c_hides_background_exit_for_running_background_side_thread(
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let parent_thread_id = prepare_local_daemon_thread(&mut app)?;
     let side_thread_id = ThreadId::new();
-    app.side_threads
+    app.threads
+        .side_threads
         .insert(side_thread_id, SideThreadState::new(parent_thread_id));
-    app.thread_event_channels.insert(
+    app.threads.thread_event_channels.insert(
         side_thread_id,
         ThreadEventChannel::new_with_session(
             THREAD_EVENT_CHANNEL_CAPACITY,
@@ -710,13 +801,13 @@ async fn daemon_ctrl_c_during_paste_burst_does_not_show_exit_menu() -> Result<()
 async fn daemon_ctrl_c_during_mcp_startup_does_not_show_background_exit_menu() -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let thread_id = prepare_local_daemon_thread(&mut app)?;
-    app.chat_widget
-        .set_mcp_startup_expected_servers(["slow".to_string()]);
     app.chat_widget.handle_server_notification(
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
+            environment_id: None,
             thread_id: Some(thread_id.to_string()),
             name: "slow".to_string(),
             status: McpServerStartupState::Starting,
+            duration_ms: None,
             error: None,
             failure_reason: None,
         }),

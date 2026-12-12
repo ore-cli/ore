@@ -14,7 +14,7 @@ async fn lifecycle_metadata_uses_local_prompt_history() -> Result<()> {
         .codex_home(local_home.path().to_path_buf())
         .build()
         .await?;
-    let local_settings = LocalSettings::from(&local_config);
+    let local_settings = crate::test_support::client_settings(&local_config);
     let history_config =
         HistoryConfig::new(local_settings.codex_home.clone(), &local_settings.history);
     codex_message_history::append_entry("local prompt", ThreadId::new(), &history_config).await?;
@@ -54,12 +54,11 @@ async fn lifecycle_metadata_uses_local_prompt_history() -> Result<()> {
         app_server.thread_params_mode = mode;
 
         let started = app_server
-            .start_thread_with_session_start_source(
+            .start_thread_in_directory(
                 &local_settings,
                 &config,
-                /*session_start_source*/ None,
-                /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
+                &[],
             )
             .await?;
         assert_eq!(started.session.message_history, expected);
@@ -70,7 +69,7 @@ async fn lifecycle_metadata_uses_local_prompt_history() -> Result<()> {
             mode,
             /*remote_cwd_override*/ None,
             app_server.thread_tool_transport(),
-            /*model_provider_override*/ None,
+            crate::app_server_session::StartupLaunchChoices::default(),
         )
         .await?;
         assert_eq!(startup.session.message_history, expected);

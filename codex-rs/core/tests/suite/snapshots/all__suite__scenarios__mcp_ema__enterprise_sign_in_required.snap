@@ -1,0 +1,5 @@
+---
+source: core/tests/suite/scenarios_mcp_ema.rs
+expression: error
+---
+The enterprise MCP server requires OAuth reauthentication. Sign in to your enterprise provider in Ore, then start a new thread.

@@ -96,7 +96,7 @@ async fn text_deltas_accumulate_across_frames_and_complete_with_usage() {
         ] if first == "Hi "
             && second == "there"
             && role == "assistant"
-            && content == &[ContentItem::OutputText { text: "Hi there".to_string() }]
+            && content == &[ContentItem::OutputText { text: "Hi there".to_string(), annotations: None, logprobs: None }]
             && response_id == "resp-1"
             && usage.input_tokens == 100
             && usage.cached_input_tokens == 40
@@ -304,7 +304,7 @@ async fn hitting_the_output_cap_flushes_the_partial_content() {
             ResponseEvent::OutputTextDelta(_),
             ResponseEvent::OutputItemDone(ResponseItem::Message { content, .. }),
             ResponseEvent::Completed { end_turn: Some(false), .. },
-        ] if content == &[ContentItem::OutputText { text: "half a sentence".to_string() }]
+        ] if content == &[ContentItem::OutputText { text: "half a sentence".to_string(), annotations: None, logprobs: None }]
     );
 }
 

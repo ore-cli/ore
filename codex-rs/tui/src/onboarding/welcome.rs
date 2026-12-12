@@ -20,6 +20,7 @@ use crate::onboarding::keys;
 use crate::onboarding::onboarding_screen::KeyboardHandler;
 use crate::onboarding::onboarding_screen::StepStateProvider;
 use crate::tui::FrameRequester;
+use crate::tui::TuiEvent;
 
 use super::onboarding_screen::StepState;
 
@@ -87,9 +88,15 @@ impl WelcomeWidget {
         self.presentation.set(presentation);
     }
 
-    /// An unfocused terminal keeps the crystal on its current frame instead of
-    /// spinning it, as upstream holds its logo still when faded.
-    pub(crate) fn set_focused(&self, focused: bool) {
+    /// Upstream's draw-event hook, kept for the crystal. A resume hides it, as
+    /// upstream hides its logo; a resize needs nothing, because the crystal
+    /// measures no window size to invalidate. An unfocused terminal keeps the
+    /// crystal on its current frame instead of spinning it, as upstream holds its
+    /// logo still when faded.
+    pub(super) fn handle_draw_event(&self, event: &TuiEvent, focused: bool) {
+        if matches!(event, TuiEvent::Resume) {
+            self.set_presentation(Presentation::Hidden);
+        }
         self.focused.set(focused);
     }
 

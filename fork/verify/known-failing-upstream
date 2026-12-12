@@ -121,7 +121,6 @@ package(codex-tui) & test(=history_cell::tests::pnpm_update_available_history_ce
 package(codex-tui) & test(=history_cell::tests::session_info_availability_nux_tooltip_snapshot)
 package(codex-tui) & test(=history_cell::tests::standalone_unix_update_available_history_cell_snapshot)
 package(codex-tui) & test(=history_cell::tests::standalone_windows_update_available_history_cell_snapshot)
-package(codex-tui) & test(=history_cell::tests::vite_plus_update_available_history_cell_snapshot)
 package(codex-tui) & test(=startup_draft::tests::startup_draft_clears_loading_status_when_starting_fresh)
 package(codex-tui) & test(=startup_draft::tests::startup_draft_renders_full_empty_and_multiline_composer_frames)
 package(codex-tui) & test(=startup_draft::tests::startup_draft_waits_for_onboarding_before_accepting_input)
@@ -144,13 +143,24 @@ package(codex-tui) & test(=status::tests::status_snapshot_truncates_in_narrow_te
 package(codex-tui) & test(=status::tests::status_snapshot_uses_default_reasoning_when_config_empty)
 package(codex-tui) & test(=status::tests::status_snapshot_uses_generic_limit_labels_for_unsupported_windows)
 package(codex-tui) & test(=status::tests::status_uses_server_provider_id_and_auth_requirement)
-package(codex-tui) & test(=status::tests::transcript_overlay_remeasures_status_after_rate_limit_refresh)
 # The same version-string mismatch in two header snapshots rust-v0.161.0
 # added. One records `v0.0.0`; the other masks the number as `v<VERSION>` but
 # keeps the padding a five-character version leaves, so `0.161.0` shifts it.
 # Both fail identically on a pristine rust-v0.161.0.
 package(codex-tui) & test(empty_state_animation_preserves_header_cursor_and_footer)
 package(codex-tui) & test(owned_startup_keeps_the_live_bottom_geometry)
+# Eight more snapshots of the same mismatch at rust-v0.161.0: each records the
+# CLI version as `0.0.0` (`v0.0.0`, `Codex CLI v0.0.0`, `Update available ·
+# 0.0.0`) and the tag renders `0.161.0`. All eight fail on a pristine
+# rust-v0.161.0.
+package(codex-tui) & test(daemon_menu_is_read_only_and_confirmation_can_cancel_or_handoff)
+package(codex-tui) & test(reconnect_allows_slow_hydration_but_bounds_a_stalled_server)
+package(codex-tui) & test(reconnect_daemon_command_center_after_socket_replacement_without_a_conversation)
+package(codex-tui) & test(owned_startup_hides_tip_in_transcript)
+package(codex-tui) & test(=status::tests::status_snapshot_wraps_halfwidth_kana_in_narrow_terminal)
+package(codex-tui) & test(=status::tests::status_snapshot_wraps_in_narrow_terminal)
+package(codex-tui) & test(long_update_command_keeps_selected_skip_visible_in_a_short_viewport)
+package(codex-tui) & test(=update_prompt::tests::update_prompt_snapshot)
 
 # --- codex-v8-poc ------------------------------------------------------
 package(codex-v8-poc) & test(=tests::sandbox_feature_matches_linked_v8)
@@ -163,3 +173,46 @@ package(codex-v8-poc) & test(=tests::sandbox_feature_matches_linked_v8)
 # pass. ore-upstream-probe reports it passing only because that runner has no
 # usable bwrap and the test returns early with "skipping sandbox test".
 package(codex-exec-server) & test(=shell_snapshot::shell_snapshot_concurrent_replays_keep_independent_readers::blocked_descriptor_path)
+# The same version-string mismatch at rust-v0.177.0, in an inline snapshot:
+# it records the session header as `OpenAI Codex (v0.0.0)` and the tag renders
+# `v0.177.0`. Fails identically on pristine rust-v0.177.0 under
+# ore-upstream-probe (run 48843094069, ubuntu-24.04).
+package(codex-tui) & test(=app::tests::session_lifecycle_requests::new_session_tests::cloud_fresh_session_refreshes_account_without_project_config)
+
+# --- rust-v0.177.0 ---------------------------------------------------
+# Each fails on a pristine rust-v0.177.0 under ore-upstream-probe in ore-ci's
+# environment, as on the candidate in both runs of ore-ci 48942334139:
+# codex-core 48973105645, codex-exec-server-cli 48973108132,
+# codex-plugin-archive-verification 48973110505, codex-tui 48973112870,
+# codex-v8-poc 48973115155.
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::astra_refreshes_plugin_tools_and_skills_in_an_existing_thread::simplified_selection_hints_off)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::astra_refreshes_plugin_tools_and_skills_in_an_existing_thread::simplified_selection_hints_on)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::code_mode_catalog_messages::ranked_search_composed_schema)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::config_tools::live_settings_from_code_mode)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::environment_info_tool_defers_facts_until_lookup)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::frozen_cloud_skills::frozen_cloud_skills_with_named_executor_request_history)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::guardian_reconsideration::guardian_denial_reconsideration)
+# since: rust-v0.177.0
+package(codex-exec-server-cli) & test(=standalone_initializes_reports_version_and_runs_helpers)
+# since: rust-v0.177.0
+package(codex-plugin-archive-verification) & test(=install_verifies_eval_archives_before_cloud_mutation)
+# since: rust-v0.177.0
+package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal_fits_the_tallest_tab_and_scrolls_only_in_a_short_pane)
+# since: rust-v0.177.0
+package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal_selects_and_copies_fields_through_an_active_turn)
+# since: rust-v0.177.0
+package(codex-v8-poc) & test(=tests::reads_typed_array_contents_with_the_compiled_binding_size)
+# Present at rust-v0.161.0, where they pass; at rust-v0.177.0 they fail on
+# pristine upstream (codex-core probe 48973105645) as on the candidate.
+package(codex-core) & test(=suite::scenarios::astra_continues_after_input_yields_a_code_mode_cell)
+package(codex-core) & test(=suite::scenarios::astra_reads_code_mode_call_timing)
+package(codex-core) & test(=suite::scenarios::astra_settings_release_check_with_direct_and_code_mode_tools)
+package(codex-core) & test(=suite::scenarios::astra_switches_environments_for_the_rest_of_the_active_turn)
+package(codex-core) & test(suite::scenarios::code_mode_catalog_messages::catalog)

@@ -108,6 +108,16 @@ engine:
     # text stays out of the notify payload; rewritten, that check passes vacuously.
     - codex-rs/app-server/tests/suite/v2/guardian_v2.rs
     - codex-rs/core/tests/suite/guardian_review.rs
+    # Two more copies of that prompt's text. core's direct-review scenarios
+    # normalise "Reviewed Codex session id: {parent}" through a helper the
+    # environment and direct-MCP scenarios share; guardian-reviewer's prompt
+    # tests assert "The Codex agent has requested the following next action:".
+    - codex-rs/core/tests/suite/scenarios_guardian_direct_review.rs
+    - codex-rs/ext/guardian-reviewer/src/prompt_tests.rs
+    # rust-v0.177.0's status-line reflow test feeds the line a bundled provider
+    # label "Codex" and asserts where it wraps at each width. That label is test
+    # input, not ore's UI; rebranded to three letters it stops wrapping at 12.
+    - codex-rs/tui/src/bottom_pane/status_line_tests.rs
     - codex-rs/tui/prompt_for_init_command.md
     # A five-line README for a crate ore vendors and does not modify. Every
     # "Codex" in it names OpenAI's first-party product, and its issue-tracker
@@ -226,7 +236,7 @@ categories:
     - name: cli-command-in-help-text
       note: subcommand list is re-derived from `enum Subcommand` by --audit; this rule is the bulk rewrite.
       globs: ["codex-rs/**/*.rs", "codex-rs/**/*.txt", "**/*.md", "scripts/**/*.py", "scripts/**/*.sh", "codex-cli/scripts/**/*.sh", ".github/ISSUE_TEMPLATE/*.yml", ".github/**/*.md"]
-      pattern: '(?<![\w./-])codex(?= (?:agents|app|app-server|apply|archive|cloud|completion|debug|delete|doctor|exec|exec-server|execpolicy|features|fork|login|logout|mcp|mcp-server|migrate-rollouts|plugin|queue|remote-control|responses-api-proxy|resume|review|sandbox|stdio-to-uds|tcp-tunnel|unarchive|update)\b)'
+      pattern: '(?<![\w./-])codex(?= (?:agents|app|app-server|apply|archive|cloud|completion|debug|delete|doctor|exec|exec-server|execpolicy|features|fork|login|logout|mcp|mcp-server|migrate-nfs-db|migrate-rollouts|plugin|queue|remote-control|responses-api-proxy|resume|review|sandbox|stdio-to-uds|tcp-tunnel|unarchive|update)\b)'
       replace: '${bin}'
 
     - name: cli-command-before-flag
@@ -298,6 +308,19 @@ categories:
       rust_literals_only: false
       pattern: '`codex \{subcommand\}`'
       replace: '`${bin} {subcommand}`'
+
+    - name: cli-command-before-command-placeholder
+      note: >
+        The same shape again under another placeholder name: rust-v0.171.0's
+        "`codex {command}` received conflicting remote server endpoints", raised
+        when a subcommand gets two --remote values. The CLI test asserts the
+        message verbatim, so its copy is rewritten with it.
+      files: [codex-rs/cli/src/main.rs, codex-rs/cli/tests/queue.rs]
+      rust_literals_only: false
+      pattern: '`codex \{command\}`'
+      replace: '`${bin} {command}`'
+      # since: rust-v0.171.0 -- matches nothing at older bases.
+      optional: true
 
     - name: disconnect-reconnect-command-is-ore
       note: >
@@ -460,18 +483,23 @@ categories:
         went stale and stopped the sync. A relocation is mechanical and needs no
         review; a WORDING change is what these rules must keep failing on, and
         the pattern still enforces that.
+
+        rust-v0.174.0 reworded every tip (`/feedback` in backticks, logs sent "to
+        OpenAI"). Both wordings match until the base reaches that tag.
       globs: ["codex-rs/tui/**/tooltips.txt"]
       rust_literals_only: false
-      pattern: '(?m)^Use \*\*/feedback\*\* to send logs to the maintainers when something looks off\.$'
+      pattern: '(?m)^(?:Use \*\*/feedback\*\* to send logs to the maintainers when something looks off\.|Use `/feedback` to collect and \(optionally\) send logs to OpenAI when something looks off\.)$'
       replace: ''
 
     - name: tooltip-drops-the-forum-that-is-not-ours
       note: >
         OpenAI's forum, not ore's. Matches either spelling
         because ui-bare-product-name may rewrite Codex to Ore before this runs.
+        rust-v0.174.0 renamed it the OpenAI Developer Community; both wordings
+        match until the base reaches that tag.
       globs: ["codex-rs/tui/**/tooltips.txt"]
       rust_literals_only: false
-      pattern: '(?m)^Visit the \[(?:Codex|Ore) community forum\]\(https://community\.openai\.com/c/codex/37\)\.$'
+      pattern: '(?m)^(?:Visit the \[(?:Codex|Ore) community forum\]\(https://community\.openai\.com/c/codex/37\)\.|Visit the \[OpenAI Developer Community\]\(https://community\.openai\.com/c/codex/37\) to share ideas with other (?:Codex|Ore) users\.)$'
       replace: ''
 
     - name: ui-bare-lowercase-label
@@ -598,6 +626,25 @@ categories:
       # this pattern to match on a second pass.
       pattern: 'curl -fsSL (?P<url>\S+) \| CODEX_NON_INTERACTIVE=1 sh'
       replace: 'curl -fsSL \g<url> -o \"${TMPDIR:-/tmp}/ore-install.sh\" && CODEX_NON_INTERACTIVE=1 sh \"${TMPDIR:-/tmp}/ore-install.sh\"'
+      # Absorbed upstream at rust-v0.166.0, which builds the command as
+      # `s=$(curl -fsSL <url>) && CODEX_NON_INTERACTIVE=1 eval "$s"` -- a failed
+      # download fails the command. Optional so older bases still get the fix;
+      # delete the rule once the series base is rust-v0.166.0 or later.
+      optional: true
+
+    - name: update-command-offline-test-host
+      note: >
+        rust-v0.166.0's standalone_unix_update_fails_when_installer_download_fails
+        swaps `https://chatgpt.com` out of the update command for file:///dev/null and
+        asserts the swap happened. hosted-install-sh-url points that command at
+        github.com, so the test's own literal replaced nothing and the assertion
+        failed on the assembled tree only. The test's copy follows the command's host.
+      files: [codex-rs/tui/src/update_action.rs]
+      rust_literals_only: false
+      pattern: '\.replace\("https://chatgpt\.com", "file:///dev/null"\)'
+      replace: '.replace("https://github.com", "file:///dev/null")'
+      # since: rust-v0.166.0 -- matches nothing at older bases.
+      optional: true
 
     - name: config-home-in-help-text
       note: >
@@ -644,6 +691,21 @@ categories:
       rust_literals_only: false
       pattern: 'home\.join\("\.codex"\)'
       replace: 'home.join(".${bin}")'
+
+    - name: gov-cloud-test-waits-for-the-session-header
+      note: >
+        gov_cloud_guidance_tests.rs dismisses the GovCloud guidance, then loops
+        until `screen_contains("OpenAI Codex")` -- the session header. ui-openai-codex
+        would turn that into "Ore", which the guidance screen itself contains
+        ("Using Ore with AWS GovCloud"), so the loop stopped before the
+        acknowledgment was saved. Waiting for "Ore (v" matches only the header.
+        Runs before ui-openai-codex, which would otherwise consume the text.
+      files: [codex-rs/tui/tests/suite/gov_cloud_guidance_tests.rs]
+      rust_literals_only: false
+      pattern: 'screen_contains\("OpenAI Codex"\)'
+      replace: 'screen_contains("${product_name} (v")'
+      # since: rust-v0.176.0 -- the test does not exist at older bases.
+      optional: true
 
     - name: ui-openai-codex
       globs: ["codex-rs/**/*.rs", "**/*.md", "*.nix", "codex-rs/**/*.nix"]
@@ -781,10 +843,25 @@ categories:
         `vendor/<target>/codex/codex`: install.sh reads that path unchanged and copies it out
         to `ore`. Rebranding any of those would make the fixture describe a bundle that does
         not exist.
+
+        `install_dir / "codex"` is the visible command a shell finds after sourcing the
+        profile the installer wrote, and `root / "bin" / "codex"` is an existing launcher on
+        PATH for the installer to classify; install.sh links and looks up `ore` for both.
       files: [scripts/install/test_install_sh.py]
       rust_literals_only: false
-      pattern: '(?P<lead>(?:install_bin|package_dir|current) / (?:"bin" / )?)"codex"'
+      pattern: '(?P<lead>(?:install_bin|install_dir|package_dir|current|root) / (?:"bin" / )?)"codex"'
       replace: '\g<lead>"ore"'
+
+    - name: installer-test-profile-lookup-is-ore
+      note: >
+        The other half of the profile test above: it sources the profile and runs
+        `command -v codex`, which finds nothing, because the installer put `ore` on PATH.
+      files: [scripts/install/test_install_sh.py]
+      rust_literals_only: false
+      pattern: "(?<=&& command -v )codex(?=')"
+      replace: '${bin}'
+      # since: rust-v0.171.0 -- the test does not exist at older bases.
+      optional: true
 
     - name: daemon-prepared-install-entrypoint-is-ore
       note: >
@@ -797,7 +874,14 @@ categories:
         ore daemon refused its own package: "local Ore package is missing
         bin/codex". The macOS CodexCLI.app branch is left alone: ore's package
         builds no app bundle, so it is never taken.
-      files: [codex-rs/app-server-daemon/src/prepare_install.rs]
+        release_pruning.rs (rust-v0.162.0+) admits a release for pruning only if
+        its manifest entrypoint is `bin/codex`, and skips the installer's alias
+        only if it points there; with ore's `bin/ore` no old ore release was
+        ever retired.
+      files:
+        - codex-rs/app-server-daemon/src/prepare_install.rs
+        # Absent before rust-v0.162.0, where it matches nothing.
+        - codex-rs/app-server-daemon/src/release_pruning.rs
       rust_literals_only: false
       pattern: '"bin/codex(?P<exe>(?:\.exe)?)"'
       replace: '"bin/${bin}\g<exe>"'
@@ -818,7 +902,13 @@ categories:
       note: >
         The alias half of daemon-prepared-install-entrypoint-is-ore: the bare
         `"codex"` passed to join() and Path::new() names the installer's alias.
-      files: [codex-rs/app-server-daemon/src/prepare_install.rs]
+        release_pruning.rs skips that alias by name, and seeds_full_package
+        stages one beside the `bin/ore` its fixtures rule gives the package.
+      files:
+        - codex-rs/app-server-daemon/src/prepare_install.rs
+        # Both absent before rust-v0.162.0's pruning, where they match nothing.
+        - codex-rs/app-server-daemon/src/release_pruning.rs
+        - codex-rs/app-server-daemon/src/prepare_install_tests.rs
       rust_literals_only: false
       pattern: '(?<=\()"codex"(?=\))'
       replace: '"${bin}"'
@@ -834,6 +924,10 @@ categories:
       files:
         - codex-rs/app-server-daemon/src/prepare_install_tests.rs
         - codex-rs/cli/tests/app_server_daemon.rs
+        # Upstream split the fixtures out of app_server_daemon.rs into these
+        # modules after rust-v0.161.0; absent at older bases, where they match nothing.
+        - codex-rs/cli/tests/app_server_daemon/support.rs
+        - codex-rs/cli/tests/app_server_daemon/package.rs
       rust_literals_only: false
       pattern: '(?<=["/])bin/codex(?=")'
       replace: 'bin/${bin}'
@@ -849,6 +943,20 @@ categories:
       pattern: '\{ "codex\.exe" \} else \{ "codex" \}'
       replace: '{ "${bin}.exe" } else { "${bin}" }'
 
+    - name: daemon-startup-test-despaced-restart-prompt
+      note: >
+        daemon_startup.rs strips spaces from the PTY screen before matching, so
+        it spells the folder-consent prompt "Restart Codex to continue." as
+        "RestartCodextocontinue.". ui-bare-product-name rebrands the prompt but
+        cannot see a product name with no word boundary around it, so the test
+        waited for text ore never draws.
+      files: [codex-rs/cli/tests/daemon_startup.rs]
+      rust_literals_only: false
+      pattern: '"RestartCodextocontinue\."'
+      replace: '"Restart${product_name}tocontinue."'
+      # since: rust-v0.176.0 -- the literal does not exist at older bases.
+      optional: true
+
     - name: install-sh-test-bin-path-literals
       note: >
         rust-v0.161.0's daemon-install test spells two entrypoint paths as single
@@ -856,9 +964,12 @@ categories:
         `daemon / "releases" / release_name / "bin/codex"` for the managed one.
         install.sh installs both as ore, so the fixture reads files that do not
         exist; same entrypoint move as the component-shaped rule above.
+        The fake bundle's codex-package.json says `"entrypoint": "bin/codex"` too
+        (rust-v0.164.0+); release pruning reads it and leaves alone any release
+        whose entrypoint is not `bin/ore`, so no fixture release was ever pruned.
       files: [scripts/install/test_install_sh.py]
       rust_literals_only: false
-      pattern: '(?<=/ ")(?P<dir>install-bin|bin)/codex(?=")'
+      pattern: '(?:(?<=/ ")|(?<="entrypoint": "))(?P<dir>install-bin|bin)/codex(?=")'
       replace: '\g<dir>/${bin}'
 
     - name: install-sh-test-managed-bin-in-release-path
@@ -885,13 +996,21 @@ categories:
         the character before the C is the `n` of the escape. rust-v0.155.0's model-migration copy
         reached a user that way, so the escape counts as a boundary too.
       globs: ["codex-rs/**/*.rs", "codex-rs/**/*.js", "codex-rs/**/*.toml", "codex-rs/**/*.txt", "codex-cli/**/*.js", "codex-cli/**/*.json", "**/*.md", "scripts/**/*.py", "scripts/**/*.sh", "scripts/install/*"]
-      exclude: ["codex-rs/tui/src/pets/*"]
+      # mermaid_tests.rs: its fixture label "Codex reply" sizes a rendered box, and
+      # the stream/close/resize test records that render. Rebranded to "Ore reply"
+      # the box narrows, and the snapshot regen recorded an inconsistent frame
+      # (rust-v0.177.0 candidate 57c232707e); untouched, upstream's snapshot holds.
+      exclude: ["codex-rs/tui/src/pets/*", "codex-rs/cli/tests/login.rs", "codex-rs/tui/src/streaming/mermaid_tests.rs"]
       # `(?<!OpenAI\.)` and the artifact suffixes protect names that identify
       # OpenAI's DESKTOP APP, not this CLI: the MSIX identity OpenAI.Codex, the
       # Codex.dmg / Codex-latest-x64.dmg download URLs, and the Codex/Logs
       # directory. Rebranding those does not rename anything -- it produces a
       # package name, a URL and a path that match no installation that exists.
-      pattern: '(?<!You are )(?<!OpenAI\.)(?<!X-OpenAI-Internal-)(?<!/Volumes/)(?:\b|(?<=\\n))Codex\b(?! (?:backend|app(?![a-z-])|App|extension|Extension|[Cc]loud))(?!\.dmg)(?!\.app)(?!-latest)(?!/Logs)'
+      # `(?! Auth\b)`: "Codex Auth" is the OS keyring service strings.toml keeps.
+      # rust-v0.177.0's enterprise login test mocks the keyring by that name;
+      # rebranded to "Ore Auth" it never matched the login crate's lookup, and
+      # enterprise_login_attempt_lifecycle::login hung until nextest killed it.
+      pattern: '(?<!You are )(?<!OpenAI\.)(?<!X-OpenAI-Internal-)(?<!X-)(?<!/Volumes/)(?:\b|(?<=\\n))Codex\b(?! (?:backend|app(?![a-z-])|App|extension|Extension|[Cc]loud))(?!\.dmg)(?!\.app)(?!-latest)(?!/Logs)(?! Auth\b)'
       replace: '${product_name}'
 
     - name: article-before-product-name
@@ -979,9 +1098,14 @@ categories:
         and so must name the same file the legacy fixture wrote. Each is
         resolved through managed_codex_bin(), which names the entrypoint ore. The
         `echo codex 1.1.0` version banner stays: the parser reads the second word.
+        rust-v0.177.0 adds two more: the resource-only update copies the
+        release's binary to `'{root}/releases/{next_release}/codex'`, and the
+        stale release the no-op update must retire declares
+        `"entrypoint": "bin/codex"` beside a `bin/ore` -- a manifest the pruner
+        rightly refuses.
       files: [codex-rs/app-server-daemon/src/update_loop_tests.rs]
       rust_literals_only: false
-      pattern: '(?P<lead>\.join\("(?:current/)?(?:bin/)?|/bin/|/releases/\{release\}/)codex(?=[''"])'
+      pattern: '(?P<lead>\.join\("(?:current/)?(?:bin/)?|/bin/|/releases/\{(?:release|next_release)\}/|"entrypoint": "bin/)codex(?=[''"])'
       replace: '\g<lead>${bin}'
 
   # ------------------------------------------------------------------------ URLs
@@ -1144,9 +1268,31 @@ categories:
       replace: 'BIN_PATH="$BIN_DIR/${bin}"'
 
     - name: installer-entrypoint-paths
+      # `candidate` is the release-pruning loop (rust-v0.164.0). Its alias
+      # check, `readlink "$candidate/codex"` against `bin/codex`, had only the
+      # right-hand side rebranded through `bin/`, so it compared the `codex`
+      # link -- which an ore release does not have; it links `ore` -- with
+      # `bin/ore`. Every candidate failed it and no old release was ever pruned.
       globs: ["scripts/install/install.sh"]
-      pattern: '((?:bin|release_dir|stage_release|CURRENT_LINK|current)/)codex(?![\w./-])'
+      pattern: '((?:bin|release_dir|stage_release|candidate|CURRENT_LINK|current)/)codex(?![\w./-])'
       replace: '\1${bin}'
+
+    - name: installer-prune-guard-counts-ore
+      note: >
+        Pruning deletes old releases only when no process could be using one, and
+        declines outright when a process it cannot inspect is named like the CLI or
+        a bundled helper: `codex* | rg | bwrap)`, in the Linux and the macOS
+        branch. The rebranded comment above it says "Only an unreadable Ore or
+        bundled helper prevents safe pruning", but ore's CLI runs as `ore`, which
+        `codex*` does not match -- so an unreadable running ore did not hold
+        pruning back. The helpers keep their codex-* names and stay matched.
+      files: [scripts/install/install.sh]
+      rust_literals_only: false
+      # `(?<!\| )` keeps it idempotent: in its own output `codex*` follows `| `.
+      pattern: '(?<=\s)(?<!\| )codex\* \| rg \| bwrap\)'
+      replace: '${bin} | codex* | rg | bwrap)'
+      # since: rust-v0.164.0 -- pruning does not exist at older bases.
+      optional: true
 
     - name: installer-ps1-entrypoint-paths
       globs: ["scripts/install/install.ps1"]
@@ -1268,6 +1414,11 @@ allowlist:
     # would make the sentence false, so ui-bare-product-name protects them and
     # the audit must not report them either.
     - Codex Cloud
+    # Same service, lower-case: ui-bare-product-name's lookahead already leaves
+    # `Codex [Cc]loud` alone, so listing only the capitalised form made the audit
+    # flag text the rule deliberately kept. rust-v0.162.0's cloud-client crate
+    # ("Codex cloud ThreadService") blocked the sync on exactly that mismatch.
+    - Codex cloud
     - Codex backend
     - Codex App Server
     - Codex app
@@ -1276,7 +1427,21 @@ allowlist:
     - Codex extension
     - Codex desktop
     - Codex App
+    # A component of OpenAI's design system, named in a comment of the inline
+    # visualization stylesheet (rust-v0.167.0) the TUI viewer embeds; it names
+    # the component the CSS copies, not this CLI.
+    - Codex Button
     - X-OpenAI-Internal-Codex-Residency
+    # An HTTP header upstream's tests set by name; ui-bare-product-name leaves
+    # it alone because a renamed header is a different header.
+    - X-Codex-Exclude-Stream-Fields
+    # cli/tests/login.rs snapshots of messages produced inside the auth fence
+    # (login/, workload-identity/), which the rebrand does not touch.
+    - visible to the Codex process
+    - in your Codex configuration
+    # tui mermaid_tests.rs fixture label, left as upstream wrote it so the
+    # recorded render stays upstream's; see ui-bare-product-name's exclude.
+    - Codex reply<br/>completed
     - client_name
 
 audit:
@@ -1330,10 +1495,13 @@ audit:
     # Contributor-only tooling that deliberately installs upstream Codex
     - .devcontainer/
     # Build/config comments that never reach a user
+    - codex-cli/scripts/build_npm_package.py
     - MODULE.bazel
     - codex-rs/deny.toml
     - codex-rs/.config/
     - codex-rs/bwrap/
+    # Risk guidance for upstream's review bot (rust-v0.171.0); read by no user.
+    - codex-rs/tui/TEMPEST_REVIEW
     # Captured upstream model output kept verbatim as a test fixture
     - codex-rs/chatgpt/tests/
     # Names the *installed OpenAI app* in endpoint-security guidance
@@ -1343,6 +1511,9 @@ audit:
     - codex-rs/exec-server/testing/
     # Sample skill that documents OpenAI's own docs surface
     - codex-rs/skills/src/assets/samples/
+    # ...and the test of that sample's download scripts, whose fixture stands in
+    # for the Codex manual they fetch from OpenAI
+    - codex-rs/skills/tests/openai_docs_downloads.test.mjs
     # Plugin/OAuth fixtures whose strings are third-party wire values
     - codex-rs/core-plugins/src/agent_plugin_manifest_tests.rs
     - codex-rs/rmcp-client/src/
