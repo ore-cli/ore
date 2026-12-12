@@ -15,12 +15,11 @@
 # looking at the tree rather than at the branch a tag happens to be reachable
 # from.
 #
-# Two prerequisite releases must already exist in THIS repository:
-#   * `ore-zsh-v*` (ore-zsh-release.yml) -- every bundle fetches the patched
-#     zsh through its DotSlash manifest, with no fallback, and verifies the
-#     manifest against CODEX_ZSH_MANIFEST_SHA256 below.
-#   * `ore-rusty-v8-v*` (ore-rusty-v8-mirror.yml), once the assemble-time
-#     substitution repoints setup-rusty-v8 at the mirror.
+# One prerequisite release must already exist in THIS repository:
+# `ore-rusty-v8-v*` (ore-rusty-v8-mirror.yml), once the assemble-time
+# substitution repoints setup-rusty-v8 at the mirror. Packages no longer carry
+# a patched zsh: upstream stopped bundling it (openai/codex#52213, in
+# rust-v0.177.0) and deleted the packager options and verify script with it.
 name: ore-release
 
 on:
@@ -45,18 +44,8 @@ on:
 env:
   # scripts/codex_package/targets.py raises at import time when this is unset
   # (added upstream in 0.147), and every packaging step plus the inline helper
-  # that fetches rg/zsh imports it.
+  # that fetches rg imports it.
   CODEX_REPO_ROOT: ${{ github.workspace }}
-  # ore's OWN zsh sidecar release, not upstream's codex-zsh-v0.1.0: the
-  # download below is scoped to ${GITHUB_REPOSITORY}.
-  CODEX_ZSH_RELEASE_TAG: ore-zsh-v0.1.0
-  # PLACEHOLDER -- fill after the first ore-zsh-v0.1.0 publish with:
-  #   curl -fsSL https://github.com/ore-cli/ore/releases/download/ore-zsh-v0.1.0/codex-zsh | shasum -a 256
-  # ore's manifest embeds ore's own download URLs, so its digest necessarily
-  # differs from upstream's. tag-check refuses to build while this is not a
-  # 64-character lowercase hex digest, so the failure arrives in 30 seconds
-  # rather than as a checksum mismatch 90 minutes into the matrix.
-  CODEX_ZSH_MANIFEST_SHA256: "08daa8bcbd79148d524c408b26dc08e9f9e9b128bd44c912916111de8f85d1c5"
 
 concurrency:
   group: ${{ github.workflow }}::${{ github.ref_name }}
@@ -94,8 +83,8 @@ jobs:
 
           # On a rehearsal there is no tag, so build one from the tree. Every
           # check below then runs exactly as it would for a real tag -- the
-          # grammar, the workspace-version equality, the three entrypoint greps
-          # and the zsh digest -- which is the point: a rehearsal that skipped
+          # grammar, the workspace-version equality and the three entrypoint
+          # greps -- which is the point: a rehearsal that skipped
           # them would prove nothing about the tag that follows.
           if [[ "$EVENT_NAME" != "push" ]]; then
             rehearse_version="${REHEARSE_VERSION:-}"
@@ -157,12 +146,6 @@ jobs:
             echo "::error::codex-cli/package.json has no ore bin entry."; missing=1; }
           if [[ "$missing" -ne 0 ]]; then
             echo "::error::This tag is not on main. Release tags must be cut on the assembled branch."
-            exit 1
-          fi
-
-          # Fail here rather than 90 minutes into the build matrix.
-          if [[ ! "${CODEX_ZSH_MANIFEST_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::CODEX_ZSH_MANIFEST_SHA256 is still a placeholder. Publish ${CODEX_ZSH_RELEASE_TAG} first, then pin the digest of its codex-zsh manifest asset in this workflow."
             exit 1
           fi
 
@@ -388,16 +371,6 @@ jobs:
           artifacts-dir: ${{ github.workspace }}/codex-rs/target/${{ matrix.target }}/release
           binaries: ${{ matrix.binaries }}
 
-      - name: Download and verify the packaged zsh manifest
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 5 \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${CODEX_ZSH_RELEASE_TAG}/codex-zsh" \
-            -o "${RUNNER_TEMP}/codex-zsh"
-          bash "${GITHUB_WORKSPACE}/.github/scripts/verify-zsh-manifest.sh" \
-            "${RUNNER_TEMP}/codex-zsh" "$CODEX_ZSH_MANIFEST_SHA256"
-
       # Unmodified upstream script: `bin/ore` inside the bundle comes from
       # scripts/codex_package/targets.py's executable_stem, not from anything
       # this workflow passes.
@@ -411,8 +384,7 @@ jobs:
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" --bundle "$BUNDLE" \
             --entrypoint-dir "target/${TARGET}/release" \
-            --archive-dir "dist/${TARGET}" \
-            --zsh-manifest "${RUNNER_TEMP}/codex-zsh"
+            --archive-dir "dist/${TARGET}"
 
       - name: Stage standalone Linux binaries
         if: runner.os == 'Linux'
@@ -651,7 +623,7 @@ jobs:
           done
 
       # Both bundles: scripts/codex_package/layout.py copies rg into every
-      # package variant, and zsh comes from ore's own sidecar release.
+      # package variant.
       - name: Fetch, sign and notarize the bundled helpers
         env:
           TARGET: ${{ matrix.target }}
@@ -666,37 +638,26 @@ jobs:
           signed_root="${GITHUB_WORKSPACE}/signed-resources/${TARGET}"
           mkdir -p "$signed_root"
 
-          curl -fsSL --retry 3 --retry-delay 5 \
-            "https://github.com/${GITHUB_REPOSITORY}/releases/download/${CODEX_ZSH_RELEASE_TAG}/codex-zsh" \
-            -o "${RUNNER_TEMP}/codex-zsh"
-          bash "${GITHUB_WORKSPACE}/.github/scripts/verify-zsh-manifest.sh" \
-            "${RUNNER_TEMP}/codex-zsh" "$CODEX_ZSH_MANIFEST_SHA256"
-
-          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$signed_root" "${RUNNER_TEMP}/codex-zsh" <<'PY'
+          PYTHONPATH="${GITHUB_WORKSPACE}/scripts" python3 - "$TARGET" "$signed_root" <<'PY'
           import shutil
           import sys
           from pathlib import Path
 
           from codex_package.ripgrep import fetch_rg
           from codex_package.targets import TARGET_SPECS
-          from codex_package.zsh import resolve_zsh_bin
 
           spec = TARGET_SPECS[sys.argv[1]]
           signed_root = Path(sys.argv[2])
-          zsh_bin = resolve_zsh_bin(spec, Path(sys.argv[3]))
-          if zsh_bin is None:
-              raise RuntimeError(f"Pinned zsh release is missing {spec.target}")
           shutil.copy2(fetch_rg(spec), signed_root / "rg")
-          shutil.copy2(zsh_bin, signed_root / "zsh")
           PY
 
-          for resource in rg zsh; do
+          for resource in rg; do
             binary="${signed_root}/${resource}"
             report="${GITHUB_WORKSPACE}/signing-reports/${ARTIFACT_NAME}/${resource}"
             mkdir -p "$report"
             chmod 0755 "$binary"
 
-            # No entitlements: third-party helpers, neither needs JIT.
+            # No entitlements: a third-party helper that does not need JIT.
             "${signing}/sign_macos_code.sh" \
               --target "$binary" --identity "$MACOS_SIGNING_IDENTITY" \
               --deep false --identifier "io.github.ore-cli.ore.${resource}" \
@@ -713,16 +674,14 @@ jobs:
           BUNDLE: ${{ matrix.bundle }}
         run: |
           set -euo pipefail
-          # --zsh-bin and --zsh-manifest are mutually exclusive, and the
-          # manifest is what tells the packager to fetch zsh itself -- exactly
-          # what the signing above exists to prevent. Pass the signed copies.
+          # Pass the signed rg; without --rg-bin the packager fetches its own
+          # unsigned copy, which is exactly what the signing above prevents.
           signed="${GITHUB_WORKSPACE}/signed-resources/${TARGET}"
           bash "${GITHUB_WORKSPACE}/.github/scripts/build-codex-package-archive.sh" \
             --target "$TARGET" --bundle "$BUNDLE" \
             --entrypoint-dir "target/${TARGET}/release" \
             --archive-dir "dist/${TARGET}" \
-            --rg-bin "${signed}/rg" \
-            --zsh-bin "${signed}/zsh"
+            --rg-bin "${signed}/rg"
 
       - name: Stage standalone macOS binaries
         env:
