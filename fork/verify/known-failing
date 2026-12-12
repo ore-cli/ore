@@ -719,3 +719,23 @@ package(codex-app-server) & test(suite::v2::critical_path_analytics::critical_pa
 # without it the test waits until nextest kills it.
 # since: rust-v0.174.0
 package(codex-app-server) & test(=suite::v2::client_metadata::tui_reports_the_current_project_assignment_on_each_turn)
+
+# --- (1)+(3) analytics and feedback force-off together, guardian v3 sync -----
+# Four v3 cases of pending_mcp_action_uses_the_configured_reviewer fail on the
+# rust-v0.177.0 candidate (both runs of ore-ci 48942334139) and pass on
+# pristine rust-v0.177.0 (probe 48973100706). The test opts into both
+# `[analytics] enabled = true` and `[feedback] enabled = true`, and needs both:
+# it awaits review events on the analytics capture, then reads the recorded
+# denial back through codex_feedback::guardian_review_failures. Demonstrated
+# on the candidate: with telemetry-analytics-off alone reverted they still fail
+# ("denial feedback", 48977878071); with telemetry-feedback-off alone reverted
+# they still fail ("deadline has elapsed", 48984126278); with both reverted all
+# four pass (48987018475). The ephemeral and native cases pass either way.
+# since: rust-v0.172.0
+package(codex-app-server) & test(=suite::v2::guardian_v2::v3_sync::pending_mcp_action_uses_the_configured_reviewer::v3_follows_subscribed_revocation_and_reapproval)
+# since: rust-v0.172.0
+package(codex-app-server) & test(=suite::v2::guardian_v2::v3_sync::pending_mcp_action_uses_the_configured_reviewer::v3_reports_high_probe_without_changing_verdicts)
+# since: rust-v0.172.0
+package(codex-app-server) & test(=suite::v2::guardian_v2::v3_sync::pending_mcp_action_uses_the_configured_reviewer::v3_reports_low_probe_without_changing_verdicts)
+# since: rust-v0.172.0
+package(codex-app-server) & test(=suite::v2::guardian_v2::v3_sync::pending_mcp_action_uses_the_configured_reviewer::v3_resamples_a_terminal_denial_once)
