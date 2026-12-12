@@ -27,6 +27,8 @@ NAME=ore-regen
 IMAGE=docker.io/library/ubuntu:24.04
 TOOLCHAIN=1.95.0
 PACKAGES=(codex-tui codex-core codex-cli)
+# Same rule as assemble.sh's local loop: exec-server-cli exists from rust-v0.162.0.
+[[ -d "$WORKTREE/codex-rs/exec-server-cli" ]] && PACKAGES+=(codex-exec-server-cli)
 
 if [[ -z "${CONTAINER_HOST:-}" ]]; then
   sock=$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null || true)
