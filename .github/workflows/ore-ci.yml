@@ -243,6 +243,25 @@ jobs:
           sudo docker image prune -af >/dev/null 2>&1 || true
           echo "after:"; df -h / | tail -1
 
+      # rust-v0.177.0's workspace was the first whose test build this runner
+      # could not finish: all four shards were killed ("The runner has received
+      # a shutdown signal", exit 143) minutes into the link phase that follows
+      # the last `Compiling` line, with 108 GB of disk free, while clippy --
+      # which builds the same crates but links nothing -- passed. That is how
+      # running out of memory looks from outside a hosted runner. Swap on the
+      # disk the step above freed lets the concurrent v8-carrying links page
+      # instead of taking the machine down; the test step logs memory headroom
+      # once a minute, so a recurrence shows whether this was the cause.
+      - name: Add swap for the link phase
+        run: |
+          set -euo pipefail
+          free -h
+          sudo fallocate -l 16G /ore-swapfile
+          sudo chmod 600 /ore-swapfile
+          sudo mkswap /ore-swapfile >/dev/null
+          sudo swapon /ore-swapfile
+          free -h
+
       - name: Install test dependencies
         run: |
           set -euo pipefail
@@ -345,6 +364,10 @@ jobs:
               args+=(-E "not ($filter)")
             fi
           fi
+          # Memory headroom once a minute; see "Add swap for the link phase".
+          ( while sleep 60; do
+              free -m | awk '/^Mem:/ {m=$7} /^Swap:/ {s=$3} END {printf "memory: %sM available, %sM swap used\n", m, s}'
+            done ) &
           cargo nextest run "${args[@]}" || rc=$?
           echo "disk after the test run:"; df -h / | tail -1
           exit "${rc:-0}"
