@@ -16,6 +16,7 @@ use codex_app_server_protocol::PatchApplyStatus as ApiPatchApplyStatus;
 use codex_app_server_protocol::PatchChangeKind as ApiPatchChangeKind;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::TokenUsageBreakdown;
 use codex_app_server_protocol::Turn;
@@ -30,6 +31,7 @@ use codex_app_server_protocol::WebSearchAction as ApiWebSearchAction;
 use codex_app_server_protocol::WebSearchItem as ApiWebSearchItem;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::AskForApproval;
@@ -124,7 +126,6 @@ fn session_configured_produces_thread_started_event() {
         active_permission_profile: None,
         cwd: test_path_buf("/tmp/project").abs(),
         reasoning_effort: None,
-        initial_messages: None,
         network_proxy: None,
         rollout_path: None,
     };
@@ -146,6 +147,8 @@ fn turn_started_emits_turn_started_event() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::InProgress,
@@ -168,7 +171,7 @@ fn turn_started_emits_turn_started_event() {
 #[test]
 fn command_execution_started_and_completed_translate_to_thread_events() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
-    let command_item = ThreadItem::CommandExecution {
+    let command_item = ThreadItemPayload::CommandExecution {
         model_context: None,
         sandbox_type: None,
         id: "cmd-1".to_string(),
@@ -185,13 +188,14 @@ fn command_execution_started_and_completed_translate_to_thread_events() {
         duration_ms: None,
     };
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: command_item,
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            command_item,
+            /*started_at_ms*/ 0,
+        ),
+    ));
     assert_eq!(
         started,
         CollectedThreadEvents {
@@ -211,8 +215,10 @@ fn command_execution_started_and_completed_translate_to_thread_events() {
     );
 
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::CommandExecution {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
                 id: "cmd-1".to_string(),
@@ -228,10 +234,9 @@ fn command_execution_started_and_completed_translate_to_thread_events() {
                 exit_code: Some(0),
                 duration_ms: Some(3),
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
     assert_eq!(
         completed,
@@ -257,16 +262,17 @@ fn empty_reasoning_items_are_ignored() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::Reasoning {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::Reasoning {
                 id: "reasoning-1".to_string(),
                 summary: Vec::new(),
                 content: vec!["raw reasoning".to_string()],
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -283,15 +289,16 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let ignored = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::Plan {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::Plan {
                 id: "plan-1".to_string(),
                 text: "ignored plan".to_string(),
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -303,8 +310,11 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
     );
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::AgentMessage {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "message-1".to_string(),
                 text: "hello".to_string(),
                 phase: None,
@@ -312,10 +322,9 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
                 delivery: None,
                 questions: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -326,6 +335,7 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::AgentMessage(AgentMessageItem {
                         text: "hello".to_string(),
+                        phase: None,
                     }),
                 },
             })],
@@ -339,16 +349,17 @@ fn reasoning_items_emit_summary_not_raw_content() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::Reasoning {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::Reasoning {
                 id: "reasoning-1".to_string(),
                 summary: vec!["safe summary".to_string()],
                 content: vec!["raw reasoning".to_string()],
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -372,8 +383,10 @@ fn web_search_completion_preserves_query_and_action() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::WebSearch(ApiWebSearchItem {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::WebSearch(ApiWebSearchItem {
                 id: "search-1".to_string(),
                 query: "rust async await".to_string(),
                 action: Some(ApiWebSearchAction::Search {
@@ -382,10 +395,9 @@ fn web_search_completion_preserves_query_and_action() {
                 }),
                 results: None,
             }),
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -395,7 +407,7 @@ fn web_search_completion_preserves_query_and_action() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::WebSearch(WebSearchItem {
-                        id: "search-1".to_string(),
+                        call_id: "search-1".to_string(),
                         query: "rust async await".to_string(),
                         action: WebSearchAction::Search {
                             query: Some("rust async await".to_string()),
@@ -436,22 +448,24 @@ fn web_search_page_actions_and_results_survive_json_output() {
         ] {
             let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
             let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-                ItemCompletedNotification {
-                    item: ThreadItem::WebSearch(ApiWebSearchItem {
+                ItemCompletedNotification::new(
+                    "thread-1".to_string(),
+                    "turn-1".to_string(),
+                    ThreadItemPayload::WebSearch(ApiWebSearchItem {
                         id: "search-1".to_string(),
                         query: url.to_string(),
                         action: Some(action.clone()),
                         results: results.clone(),
                     }),
-                    thread_id: "thread-1".to_string(),
-                    turn_id: "turn-1".to_string(),
-                    completed_at_ms: 0,
-                },
+                    /*started_at_ms*/ None,
+                    /*completed_at_ms*/ 0,
+                ),
             ));
 
             let mut expected_item = json!({
-                "id": "search-1",
+                "id": "item_0",
                 "type": "web_search",
+                "call_id": "search-1",
                 "query": url,
                 "action": expected_action,
             });
@@ -470,22 +484,25 @@ fn web_search_page_actions_and_results_survive_json_output() {
 fn web_search_start_and_completion_reuse_item_id() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::WebSearch(ApiWebSearchItem {
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::WebSearch(ApiWebSearchItem {
                 id: "search-1".to_string(),
                 query: String::new(),
                 action: None,
                 results: None,
             }),
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
 
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::WebSearch(ApiWebSearchItem {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::WebSearch(ApiWebSearchItem {
                 id: "search-1".to_string(),
                 query: "rust async await".to_string(),
                 action: Some(ApiWebSearchAction::Search {
@@ -494,11 +511,17 @@ fn web_search_start_and_completion_reuse_item_id() {
                 }),
                 results: None,
             }),
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
+
+    // Serializing to a JSON value would silently overwrite duplicate keys.
+    for event in started.events.iter().chain(&completed.events) {
+        let line = serde_json::to_string(event).expect("serialize web search event");
+        let decoded = serde_json::from_str::<ThreadEvent>(&line).expect("decode web search event");
+        assert_eq!(&decoded, event);
+    }
 
     assert_eq!(
         started,
@@ -507,7 +530,7 @@ fn web_search_start_and_completion_reuse_item_id() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::WebSearch(WebSearchItem {
-                        id: "search-1".to_string(),
+                        call_id: "search-1".to_string(),
                         query: String::new(),
                         action: WebSearchAction::Other,
                         results: None,
@@ -524,7 +547,7 @@ fn web_search_start_and_completion_reuse_item_id() {
                 item: ExecThreadItem {
                     id: "item_0".to_string(),
                     details: ThreadItemDetails::WebSearch(WebSearchItem {
-                        id: "search-1".to_string(),
+                        call_id: "search-1".to_string(),
                         query: "rust async await".to_string(),
                         action: WebSearchAction::Search {
                             query: Some("rust async await".to_string()),
@@ -543,11 +566,14 @@ fn web_search_start_and_completion_reuse_item_id() {
 fn mcp_tool_call_begin_and_end_emit_item_events() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::McpToolCall {
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-1".to_string(),
                 server: "server_a".to_string(),
+                environment_id: None,
                 tool: "tool_x".to_string(),
                 status: ApiMcpToolCallStatus::InProgress,
                 arguments: json!({ "key": "value" }),
@@ -560,15 +586,17 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
                 error: None,
                 duration_ms: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::McpToolCall {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-1".to_string(),
                 server: "server_a".to_string(),
+                environment_id: None,
                 tool: "tool_x".to_string(),
                 status: ApiMcpToolCallStatus::Completed,
                 arguments: json!({ "key": "value" }),
@@ -585,10 +613,9 @@ fn mcp_tool_call_begin_and_end_emit_item_events() {
                 error: None,
                 duration_ms: Some(1_000),
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -640,10 +667,13 @@ fn mcp_tool_call_failure_sets_failed_status() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::McpToolCall {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-2".to_string(),
                 server: "server_b".to_string(),
+                environment_id: None,
                 tool: "tool_y".to_string(),
                 status: ApiMcpToolCallStatus::Failed,
                 arguments: json!({ "param": 42 }),
@@ -658,10 +688,9 @@ fn mcp_tool_call_failure_sets_failed_status() {
                 }),
                 duration_ms: Some(5),
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -691,11 +720,14 @@ fn mcp_tool_call_failure_sets_failed_status() {
 fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::McpToolCall {
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-3".to_string(),
                 server: "server_c".to_string(),
+                environment_id: None,
                 tool: "tool_z".to_string(),
                 status: ApiMcpToolCallStatus::InProgress,
                 arguments: serde_json::Value::Null,
@@ -708,15 +740,17 @@ fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
                 error: None,
                 duration_ms: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::McpToolCall {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::McpToolCall {
                 id: "mcp-3".to_string(),
                 server: "server_c".to_string(),
+                environment_id: None,
                 tool: "tool_z".to_string(),
                 status: ApiMcpToolCallStatus::Completed,
                 arguments: serde_json::Value::Null,
@@ -736,10 +770,9 @@ fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
                 error: None,
                 duration_ms: Some(10),
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -793,9 +826,11 @@ fn mcp_tool_call_defaults_arguments_and_preserves_structured_content() {
 fn collab_spawn_begin_and_end_emit_item_events() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::CollabAgentToolCall {
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-parent".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::CollabAgentToolCall {
                 id: "collab-1".to_string(),
                 tool: CollabAgentTool::SpawnAgent,
                 status: ApiCollabAgentToolCallStatus::InProgress,
@@ -806,13 +841,14 @@ fn collab_spawn_begin_and_end_emit_item_events() {
                 reasoning_effort: None,
                 agents_states: std::collections::HashMap::new(),
             },
-            thread_id: "thread-parent".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
     let completed = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::CollabAgentToolCall {
+        ItemCompletedNotification::new(
+            "thread-parent".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::CollabAgentToolCall {
                 id: "collab-1".to_string(),
                 tool: CollabAgentTool::SpawnAgent,
                 status: ApiCollabAgentToolCallStatus::Completed,
@@ -829,10 +865,9 @@ fn collab_spawn_begin_and_end_emit_item_events() {
                     },
                 )]),
             },
-            thread_id: "thread-parent".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -879,6 +914,38 @@ fn collab_spawn_begin_and_end_emit_item_events() {
             status: CodexStatus::Running,
         }
     );
+
+    // V2 reports an existing child. The start alone must close the spawn even
+    // if cancellation prevents the matching completion.
+    let spawn = |id: &str| {
+        json!({
+            "type": "subAgentActivity", "kind": "started", "id": id,
+            "agentThreadId": format!("child-{id}"), "agentPath": format!("/root/{id}")
+        })
+    };
+    let live = processor.collect_thread_events(ServerNotification::ItemStarted(
+        serde_json::from_value(json!({
+            "threadId": "thread-parent", "turnId": "turn-1", "startedAtMs": 0, "item": spawn("live")
+        }))
+        .unwrap(),
+    ));
+    assert!(matches!(
+        live.events.as_slice(),
+        [ThreadEvent::ItemStarted(_), ThreadEvent::ItemCompleted(_)]
+    ));
+
+    let recovered = processor.collect_thread_events(ServerNotification::TurnCompleted(
+        serde_json::from_value(json!({
+            "threadId": "thread-parent",
+            "turn": {"id": "turn-1", "status": "completed", "items": [spawn("live"), spawn("missed")]}
+        })).unwrap(),
+    ));
+    assert!(matches!(
+        recovered.events.as_slice(),
+        [ThreadEvent::ItemStarted(_), ThreadEvent::ItemCompleted(done), ThreadEvent::TurnCompleted(_)]
+            if matches!(&done.item.details, ThreadItemDetails::CollabToolCall(call)
+                if call.receiver_thread_ids == ["child-missed"])
+    ));
 }
 
 #[test]
@@ -886,8 +953,10 @@ fn file_change_completion_maps_change_kinds() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::FileChange {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::FileChange {
                 id: "patch-1".to_string(),
                 changes: vec![
                     ApiFileUpdateChange {
@@ -908,10 +977,9 @@ fn file_change_completion_maps_change_kinds() {
                 ],
                 status: ApiPatchApplyStatus::Completed,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -949,8 +1017,10 @@ fn file_change_declined_maps_to_failed_status() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::FileChange {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::FileChange {
                 id: "patch-2".to_string(),
                 changes: vec![ApiFileUpdateChange {
                     path: "file.txt".to_string(),
@@ -959,10 +1029,9 @@ fn file_change_declined_maps_to_failed_status() {
                 }],
                 status: ApiPatchApplyStatus::Declined,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -986,49 +1055,56 @@ fn file_change_declined_maps_to_failed_status() {
 }
 
 #[test]
-fn agent_message_item_updates_final_message() {
-    let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
+fn agent_message_item_preserves_phase_and_updates_final_message() {
+    for (phase, expected_phase) in [
+        (None, None),
+        (Some(MessagePhase::Commentary), Some("commentary")),
+        (Some(MessagePhase::PartialAnswer), Some("partial_answer")),
+        (Some(MessagePhase::FinalAnswer), Some("final_answer")),
+    ] {
+        let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::AgentMessage {
-                id: "msg-1".to_string(),
-                text: "hello".to_string(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
-    ));
-
-    assert_eq!(
-        collected,
-        CollectedThreadEvents {
-            events: vec![ThreadEvent::ItemCompleted(ItemCompletedEvent {
-                item: ExecThreadItem {
-                    id: "item_0".to_string(),
-                    details: ThreadItemDetails::AgentMessage(AgentMessageItem {
-                        text: "hello".to_string(),
-                    }),
+        let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
+            ItemCompletedNotification::new(
+                "thread-1".to_string(),
+                "turn-1".to_string(),
+                ThreadItemPayload::AgentMessage {
+                    moderation: None,
+                    id: "msg-1".to_string(),
+                    text: "hello".to_string(),
+                    phase,
+                    memory_citation: None,
+                    delivery: None,
+                    questions: None,
                 },
-            })],
-            status: CodexStatus::Running,
+                /*started_at_ms*/ None,
+                /*completed_at_ms*/ 0,
+            ),
+        ));
+
+        let mut expected_item = json!({"id": "item_0", "type": "agent_message", "text": "hello"});
+        if let Some(expected_phase) = expected_phase {
+            expected_item["phase"] = json!(expected_phase);
         }
-    );
-    assert_eq!(processor.final_message(), Some("hello"));
+        assert_eq!(
+            serde_json::to_value(collected.events).expect("serialize agent message events"),
+            json!([{"type": "item.completed", "item": expected_item}]),
+        );
+        assert_eq!(collected.status, CodexStatus::Running);
+        assert_eq!(processor.final_message(), Some("hello"));
+    }
 }
 
 #[test]
 fn agent_message_item_started_is_ignored() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let collected =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::AgentMessage {
+    let collected = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "msg-1".to_string(),
                 text: "hello".to_string(),
                 phase: None,
@@ -1036,10 +1112,9 @@ fn agent_message_item_started_is_ignored() {
                 delivery: None,
                 questions: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
 
     assert_eq!(
         collected,
@@ -1055,16 +1130,17 @@ fn reasoning_item_completed_uses_synthetic_id() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::Reasoning {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::Reasoning {
                 id: "rs-1".to_string(),
                 summary: vec!["thinking...".to_string()],
                 content: vec!["raw".to_string()],
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(
@@ -1198,6 +1274,8 @@ fn plan_update_emits_started_then_updated_then_completed() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::Completed,
@@ -1258,6 +1336,8 @@ fn plan_update_after_completion_starts_new_todo_list_with_new_id() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::Completed,
@@ -1343,6 +1423,8 @@ fn token_usage_update_is_emitted_on_turn_completion() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::Completed,
@@ -1370,6 +1452,23 @@ fn token_usage_update_is_emitted_on_turn_completion() {
     );
 }
 
+fn final_answer_events(id: &str) -> Vec<ThreadEvent> {
+    vec![
+        ThreadEvent::ItemCompleted(ItemCompletedEvent {
+            item: ExecThreadItem {
+                id: id.to_string(),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem {
+                    text: "final answer".to_string(),
+                    phase: None,
+                }),
+            },
+        }),
+        ThreadEvent::TurnCompleted(TurnCompletedEvent {
+            usage: Usage::default(),
+        }),
+    ]
+}
+
 #[test]
 fn turn_completion_recovers_final_message_from_turn_items() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
@@ -1379,15 +1478,18 @@ fn turn_completion_recovers_final_message_from_turn_items() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::AgentMessage {
+                items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                    moderation: None,
                     id: "msg-1".to_string(),
                     text: "final answer".to_string(),
                     phase: None,
                     memory_citation: None,
                     delivery: None,
                     questions: None,
-                }],
+                })],
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: None,
@@ -1400,9 +1502,7 @@ fn turn_completion_recovers_final_message_from_turn_items() {
     assert_eq!(
         completed,
         CollectedThreadEvents {
-            events: vec![ThreadEvent::TurnCompleted(TurnCompletedEvent {
-                usage: Usage::default(),
-            })],
+            events: final_answer_events("item_0"),
             status: CodexStatus::InitiateShutdown,
         }
     );
@@ -1413,9 +1513,11 @@ fn turn_completion_recovers_final_message_from_turn_items() {
 fn turn_completion_reconciles_started_items_from_turn_items() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
-    let started =
-        processor.collect_thread_events(ServerNotification::ItemStarted(ItemStartedNotification {
-            item: ThreadItem::CommandExecution {
+    let started = processor.collect_thread_events(ServerNotification::ItemStarted(
+        ItemStartedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::CommandExecution {
                 model_context: None,
                 sandbox_type: None,
                 id: "cmd-1".to_string(),
@@ -1431,10 +1533,9 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
                 exit_code: None,
                 duration_ms: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            started_at_ms: 0,
-        }));
+            /*started_at_ms*/ 0,
+        ),
+    ));
     assert_eq!(
         started,
         CollectedThreadEvents {
@@ -1458,8 +1559,10 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::CommandExecution {
+                items: vec![ThreadItem::untimed(ThreadItemPayload::CommandExecution {
                     model_context: None,
                     sandbox_type: None,
                     id: "cmd-1".to_string(),
@@ -1474,7 +1577,7 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
                     aggregated_output: Some("a.txt\n".to_string()),
                     exit_code: Some(0),
                     duration_ms: Some(3),
-                }],
+                })],
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: None,
@@ -1512,8 +1615,11 @@ fn turn_completion_reconciles_started_items_from_turn_items() {
 fn turn_completion_overwrites_stale_final_message_from_turn_items() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
     let _ = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::AgentMessage {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "msg-stale".to_string(),
                 text: "stale answer".to_string(),
                 phase: None,
@@ -1521,10 +1627,9 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
                 delivery: None,
                 questions: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     let completed = processor.collect_thread_events(ServerNotification::TurnCompleted(
@@ -1532,15 +1637,18 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::AgentMessage {
+                items: vec![ThreadItem::untimed(ThreadItemPayload::AgentMessage {
+                    moderation: None,
                     id: "msg-1".to_string(),
                     text: "final answer".to_string(),
                     phase: None,
                     memory_citation: None,
                     delivery: None,
                     questions: None,
-                }],
+                })],
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: None,
@@ -1553,9 +1661,7 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
     assert_eq!(
         completed,
         CollectedThreadEvents {
-            events: vec![ThreadEvent::TurnCompleted(TurnCompletedEvent {
-                usage: Usage::default(),
-            })],
+            events: final_answer_events("item_1"),
             status: CodexStatus::InitiateShutdown,
         }
     );
@@ -1563,11 +1669,24 @@ fn turn_completion_overwrites_stale_final_message_from_turn_items() {
 }
 
 #[test]
-fn turn_completion_preserves_streamed_final_message_when_turn_items_are_empty() {
+fn turn_completion_preserves_streamed_final_message_without_repeating_it() {
+    check_streamed_final_message(Vec::new());
+    check_streamed_final_message(vec![ThreadItem::untimed(
+        serde_json::from_value(json!({
+            "type": "agentMessage", "id": "msg-streamed", "text": "streamed answer"
+        }))
+        .unwrap(),
+    )]);
+}
+
+fn check_streamed_final_message(items: Vec<ThreadItem>) {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
     let _ = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::AgentMessage {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "msg-streamed".to_string(),
                 text: "streamed answer".to_string(),
                 phase: None,
@@ -1575,10 +1694,9 @@ fn turn_completion_preserves_streamed_final_message_when_turn_items_are_empty() 
                 delivery: None,
                 questions: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     let completed = processor.collect_thread_events(ServerNotification::TurnCompleted(
@@ -1586,8 +1704,10 @@ fn turn_completion_preserves_streamed_final_message_when_turn_items_are_empty() 
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: Vec::new(),
+                items,
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: None,
@@ -1614,8 +1734,11 @@ fn failed_turn_clears_stale_final_message() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let collected = processor.collect_thread_events(ServerNotification::ItemCompleted(
-        ItemCompletedNotification {
-            item: ThreadItem::AgentMessage {
+        ItemCompletedNotification::new(
+            "thread-1".to_string(),
+            "turn-1".to_string(),
+            ThreadItemPayload::AgentMessage {
+                moderation: None,
                 id: "msg-1".to_string(),
                 text: "partial answer".to_string(),
                 phase: None,
@@ -1623,10 +1746,9 @@ fn failed_turn_clears_stale_final_message() {
                 delivery: None,
                 questions: None,
             },
-            thread_id: "thread-1".to_string(),
-            turn_id: "turn-1".to_string(),
-            completed_at_ms: 0,
-        },
+            /*started_at_ms*/ None,
+            /*completed_at_ms*/ 0,
+        ),
     ));
 
     assert_eq!(collected.status, CodexStatus::Running);
@@ -1637,6 +1759,8 @@ fn failed_turn_clears_stale_final_message() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::Failed,
@@ -1666,11 +1790,13 @@ fn turn_completion_falls_back_to_final_plan_text() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::Plan {
+                items: vec![ThreadItem::untimed(ThreadItemPayload::Plan {
                     id: "plan-1".to_string(),
                     text: "ship the typed adapter".to_string(),
-                }],
+                })],
                 status: TurnStatus::Completed,
                 error: None,
                 started_at: None,
@@ -1722,6 +1848,8 @@ fn turn_failure_prefers_structured_error_message() {
             thread_id: "thread-1".to_string(),
             turn: Turn {
                 id: "turn-1".to_string(),
+                client_turn_id: None,
+                root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
                 items: Vec::new(),
                 status: TurnStatus::Failed,

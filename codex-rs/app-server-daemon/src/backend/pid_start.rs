@@ -10,6 +10,7 @@ use super::PidFileState;
 use super::PidRecord;
 use super::read_process_start_time;
 use crate::managed_install::executable_identity;
+use crate::telemetry::StartFailure;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -95,7 +96,7 @@ impl PidBackend {
             } else {
                 None
             };
-        let mut command = Command::new(&codex_bin);
+        let mut command = Command::from(codex_utils_process::background_command(&codex_bin));
         let stderr_log = match self.open_stderr_log().await {
             Ok(stderr_log) => stderr_log,
             Err(err) => {
@@ -172,6 +173,7 @@ impl PidBackend {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
             use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
             // A Windows process pins its working directory for its lifetime.
             // Keep both managed children out of the launching project's directory.
@@ -179,7 +181,7 @@ impl PidBackend {
             command.current_dir(&workdir);
             // Never retry inside the parent's Job Object: that would report a
             // successful launch that dies when the terminal/SSH session closes.
-            command.creation_flags(DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
+            command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB);
             if matches!(self.command_kind, PidCommandKind::UpdateLoop { .. }) {
                 match fs::remove_file(self.pid_file.with_extension("ready")).await {
                     Ok(()) => {}
@@ -214,7 +216,7 @@ impl PidBackend {
         #[cfg(not(windows))]
         let child = command.spawn().map_err(anyhow::Error::from);
         let child = crate::diagnostics::result("process_spawn", started, child);
-        let child = match child {
+        let mut child = match child {
             Ok(child) => child,
             Err(err) => {
                 if replacement.is_none() {
@@ -226,10 +228,10 @@ impl PidBackend {
                     } else {
                         ""
                     };
-                    format!(
+                    StartFailure::Spawn(format!(
                         "failed to spawn detached app-server process using {}{job_hint}",
                         self.codex_bin.display()
-                    )
+                    ))
                 });
             }
         };
@@ -239,40 +241,54 @@ impl PidBackend {
         crate::diagnostics::event("process_spawned", serde_json::json!({ "pid": pid }));
         let started = std::time::Instant::now();
         let record = async {
-            let process_start_time = read_process_start_time(pid).await?;
+            let start_time = read_process_start_time(pid).await;
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let process_identity = super::identity::read_process_details(pid)
-                .await
-                .ok()
-                .map(|(_, identity)| identity);
+            let details = super::identity::read_process_details(pid).await.ok();
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            let process_identity = None;
+            let details = None;
+            // BusyBox ps may reject our arguments. Only a live /proc identity
+            // can substitute for the legacy timestamp, which ps never returns empty.
+            let process_start_time =
+                if cfg!(target_os = "linux") && matches!(details, Some((false, _))) {
+                    start_time.unwrap_or_default()
+                } else {
+                    start_time?
+                };
             anyhow::Ok(PidRecord {
                 pid,
                 process_start_time,
-                process_identity,
+                process_identity: details.map(|(_, identity)| identity),
                 executable_identity: launched_identity,
             })
         }
         .await;
-        let record = match crate::diagnostics::result("process_identity", started, record) {
+        let stage = "process_identity";
+        let record = match crate::diagnostics::result(stage, started, record) {
             Ok(record) => record,
             Err(err) => {
-                let _ = self.terminate_process(pid);
+                let exited = managed_app_server && matches!(child.try_wait(), Ok(Some(_)));
+                if !exited {
+                    let _ = self.terminate_process(pid);
+                }
                 let mut context =
                     format!("failed to record pid-managed app-server process {pid} startup");
                 super::super::append_stderr_log_tail_context(&self.pid_file, &mut context).await;
                 if replacement.is_none() {
                     let _ = fs::remove_file(&self.pid_file).await;
                 }
-                return Err(err).context(context);
+                return if exited {
+                    Err(err).context(StartFailure::EarlyChildExit(stage, context))
+                } else {
+                    Err(err).context(StartFailure::Backend(stage, context))
+                };
             }
         };
         let contents = serde_json::to_vec(&record).context("failed to serialize pid record")?;
         let temp_pid_file = self.pid_file.with_extension("pid.tmp");
         let started = std::time::Instant::now();
+        let stage = "pid_write";
         if let Err(err) = crate::diagnostics::result(
-            "pid_write",
+            stage,
             started,
             fs::write(&temp_pid_file, &contents)
                 .await
@@ -283,12 +299,16 @@ impl PidBackend {
                 let _ = fs::remove_file(&self.pid_file).await;
             }
             return Err(err).with_context(|| {
-                format!("failed to write pid temp file {}", temp_pid_file.display())
+                StartFailure::Backend(
+                    stage,
+                    format!("failed to write pid temp file {}", temp_pid_file.display()),
+                )
             });
         }
         let started = std::time::Instant::now();
+        let stage = "pid_publish";
         if let Err(err) = crate::diagnostics::result(
-            "pid_publish",
+            stage,
             started,
             fs::rename(&temp_pid_file, &self.pid_file)
                 .await
@@ -300,7 +320,10 @@ impl PidBackend {
                 let _ = fs::remove_file(&self.pid_file).await;
             }
             return Err(err).with_context(|| {
-                format!("failed to publish pid file {}", self.pid_file.display())
+                StartFailure::Backend(
+                    stage,
+                    format!("failed to publish pid file {}", self.pid_file.display()),
+                )
             });
         }
         #[cfg(windows)]

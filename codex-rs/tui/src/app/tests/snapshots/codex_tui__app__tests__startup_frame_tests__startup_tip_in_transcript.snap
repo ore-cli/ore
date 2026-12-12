@@ -4,7 +4,7 @@ expression: "normalize_snapshot_paths(normalize_agent_center_snapshot(snapshots.
 ---
 80 columns
 
-  >_ Ore (v1.161.0)
+  >_ OpenAI Codex (v0.0.0)
      /tmp/project
 
 • Conversation continues here.
@@ -19,14 +19,14 @@ expression: "normalize_snapshot_paths(normalize_agent_center_snapshot(snapshots.
 
 
 
-› Ask Ore to do anything
+› Ask Codex to do anything
 
   GPT-5.6-Sol default · /tmp/project
   ? for shortcuts
 
 32 columns
 
-  >_ Ore (v1.161.0)
+  >_ OpenAI Codex (v0.0.0)
      /tmp/project
 
 • Conversation continues here.
@@ -40,8 +40,8 @@ expression: "normalize_snapshot_paths(normalize_agent_center_snapshot(snapshots.
 
 
 
+› Ask Codex to do anything
 
-› Ask Ore to do anything
-
-  GPT-5.6-Sol default · /tmp/pr…
+  GPT-5.6-Sol default · /tmp/
+  project
   ? for shortcuts

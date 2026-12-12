@@ -1,12 +1,17 @@
 mod connect_options;
+mod discovery_recovery;
+mod discovery_v2;
+pub use discovery_v2::supports_capability_discovery_v2;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
+use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
+use codex_config::ScopedSkillsConfig;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_protocol::capabilities::CapabilityRootLocation;
@@ -33,6 +38,7 @@ use crate::environment_config::read_environment_config;
 use crate::environment_provider::DefaultEnvironmentProvider;
 use crate::environment_provider::EnvironmentDefault;
 use crate::environment_provider::EnvironmentProvider;
+use crate::environment_provider::EnvironmentProviderEntry;
 use crate::environment_provider::EnvironmentProviderSnapshot;
 use crate::environment_provider::normalize_exec_server_url;
 use crate::environment_toml::environment_provider_from_codex_home;
@@ -66,8 +72,18 @@ pub const CODEX_EXEC_SERVER_NOISE_CHATGPT_ACCOUNT_ID_ENV_VAR: &str =
 pub enum EnvironmentConnectionState {
     /// An initialized exec-server connection is available.
     Connected,
+    /// An established session is unavailable while its transport is being recovered.
+    Recovering,
     /// No initialized exec-server connection is currently available.
     Disconnected,
+}
+
+/// Outcome of an initial connection operation, including its internal retries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectionAttemptOutcome {
+    Success,
+    Failure,
+    Cancelled,
 }
 
 /// Owns the execution/filesystem environments available to the Ore runtime.
@@ -83,8 +99,9 @@ pub enum EnvironmentConnectionState {
 ///
 /// Ordinary remote environments begin connecting when added to the manager.
 /// Provisioned remote environments connect only after they are selected for use;
-/// their deferred transport waits for provisioning to complete first. Filesystem
-/// and execution backends share the resulting startup and reconnect as needed.
+/// their Noise handshake can overlap provisioning. The exec-server session and
+/// its metadata are initialized after provisioning succeeds. Filesystem and
+/// execution backends share the resulting startup and reconnect as needed.
 #[derive(Debug)]
 pub struct EnvironmentManager {
     default_environment: Option<String>,
@@ -245,6 +262,7 @@ impl EnvironmentManager {
             },
             manager.local_runtime_paths.clone(),
             manager.http_client_factory.clone(),
+            ScopedSkillsConfig::default(),
         ));
         manager.insert_environment(REMOTE_ENVIRONMENT_ID.to_string(), environment)?;
         Ok(manager)
@@ -299,7 +317,12 @@ impl EnvironmentManager {
         } else {
             None
         };
-        for (id, transport) in environments {
+        for EnvironmentProviderEntry {
+            id,
+            transport,
+            skills,
+        } in environments
+        {
             if id.is_empty() {
                 return Err(ExecServerError::Protocol(
                     "environment id cannot be empty".to_string(),
@@ -314,6 +337,7 @@ impl EnvironmentManager {
                 transport,
                 /*local_runtime_paths*/ None,
                 http_client_factory.clone(),
+                skills,
             );
             if environment_map
                 .insert(id.clone(), Arc::new(environment))
@@ -385,6 +409,12 @@ impl EnvironmentManager {
         self.local_environment.as_ref().map(Arc::clone)
     }
 
+    /// Whether the host configured a local runtime at startup. A local app can
+    /// retain this runtime even when it exposes only remote executors.
+    pub fn has_local_runtime(&self) -> bool {
+        self.local_environment.is_some() || self.local_runtime_paths.is_some()
+    }
+
     /// Returns a named environment instance.
     pub fn get_environment(&self, environment_id: &str) -> Option<Arc<Environment>> {
         self.environments
@@ -392,6 +422,16 @@ impl EnvironmentManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(environment_id)
             .cloned()
+    }
+
+    /// Removes a registration without invalidating existing handles or changing the default ID.
+    /// The caller must coordinate removal with use and registration. The returned environment
+    /// remains alive until its last handle is dropped, outside the registry lock.
+    pub fn remove_environment(&self, environment_id: &str) -> Option<Arc<Environment>> {
+        self.environments
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(environment_id)
     }
 
     /// Records a Ready or Failed provisioning result for an environment.
@@ -403,7 +443,9 @@ impl EnvironmentManager {
     /// the first error until a Ready report arrives; a late failure cannot replace Ready. Invalid
     /// Ready information fails an existing Pending environment but does not create a missing one.
     ///
-    /// This only updates provisioning. The connection starts when the environment is selected.
+    /// The owner reports Ready when setup permits session initialization. The executor may
+    /// still be offline. Once selected, the client retries offline lookups for a bounded time
+    /// and checks the current executor identity before reusing an early connection.
     pub fn report_environment_provisioning_status(
         &self,
         environment_id: String,
@@ -477,6 +519,7 @@ impl EnvironmentManager {
                 connect_timeout,
                 http_headers: HashMap::new(),
             },
+            ScopedSkillsConfig::default(),
         )
     }
 
@@ -489,15 +532,17 @@ impl EnvironmentManager {
         &self,
         environment_id: String,
         options: RemoteEnvironmentOptions,
+        skills: ScopedSkillsConfig,
     ) -> Result<(), ExecServerError> {
         validate_environment_id(&environment_id)?;
         let transport = options.into_transport_params()?;
-        let environment = Arc::new(Environment::remote_with_transport(
+        let environment = Environment::remote_with_transport(
             transport,
             self.local_runtime_paths.clone(),
             self.http_client_factory.clone(),
-        ));
-        self.insert_environment(environment_id, environment)
+            skills,
+        );
+        self.insert_environment(environment_id, Arc::new(environment))
     }
 
     /// Returns the stable environment for an ID, creating it as pending when absent.
@@ -538,6 +583,7 @@ impl EnvironmentManager {
             })),
             self.local_runtime_paths.clone(),
             self.http_client_factory.clone(),
+            ScopedSkillsConfig::default(),
         );
         environment.provisioning_status_tx = Some(provisioning_status_tx);
         Ok(environment)
@@ -665,6 +711,7 @@ fn optional_environment_value(name: &str) -> Option<String> {
 /// paths used by filesystem helpers.
 #[derive(Clone)]
 pub struct Environment {
+    skills: ScopedSkillsConfig,
     remote_client: Option<LazyRemoteExecServerClient>,
     ready_info: Arc<ArcSwapOption<EnvironmentReadyInfo>>,
     // No sender means an ordinary environment. A provisioned environment retains a sender whose
@@ -683,6 +730,7 @@ impl Environment {
     pub fn default_for_tests() -> Self {
         Self {
             remote_client: None,
+            skills: ScopedSkillsConfig::default(),
             ready_info: Arc::new(ArcSwapOption::empty()),
             provisioning_status_tx: None,
             startup_task: Arc::new(Mutex::new(None)),
@@ -748,6 +796,7 @@ impl Environment {
                 ),
                 local_runtime_paths,
                 http_client_factory,
+                ScopedSkillsConfig::default(),
             ),
             None => match local_runtime_paths {
                 Some(local_runtime_paths) => Self::local(local_runtime_paths, http_client_factory),
@@ -762,6 +811,7 @@ impl Environment {
     ) -> Self {
         Self {
             remote_client: None,
+            skills: ScopedSkillsConfig::default(),
             ready_info: Arc::new(ArcSwapOption::empty()),
             provisioning_status_tx: None,
             startup_task: Arc::new(Mutex::new(None)),
@@ -780,14 +830,16 @@ impl Environment {
         remote_transport: ExecServerTransportParams,
         local_runtime_paths: Option<ExecServerRuntimeOptions>,
         http_client_factory: HttpClientFactory,
+        skills: ScopedSkillsConfig,
     ) -> Self {
         let client = LazyRemoteExecServerClient::new(remote_transport, http_client_factory);
-        Self::remote_with_client(client, local_runtime_paths)
+        Self::remote_with_client(client, local_runtime_paths, skills)
     }
 
     pub(crate) fn remote_with_client(
         client: LazyRemoteExecServerClient,
         local_runtime_paths: Option<ExecServerRuntimeOptions>,
+        skills: ScopedSkillsConfig,
     ) -> Self {
         let exec_backend: Arc<dyn ExecBackend> = Arc::new(RemoteProcess::new(client.clone()));
         let filesystem: Arc<dyn ExecutorFileSystem> =
@@ -795,6 +847,7 @@ impl Environment {
 
         Self {
             remote_client: Some(client.clone()),
+            skills,
             ready_info: Arc::new(ArcSwapOption::empty()),
             provisioning_status_tx: None,
             startup_task: Arc::new(Mutex::new(None)),
@@ -803,6 +856,11 @@ impl Environment {
             http_client: Arc::new(client),
             local_runtime_paths,
         }
+    }
+
+    /// Skill names required whenever this registration is selected by a turn.
+    pub fn required_skills(&self) -> &[String] {
+        &self.skills.required
     }
 
     pub fn is_remote(&self) -> bool {
@@ -879,6 +937,17 @@ impl Environment {
             .map_or_else(Vec::new, |ready_info| {
                 ready_info.selected_capability_roots.clone()
             })
+    }
+
+    /// Observes initial connection attempts from the end of provisioning through client installation.
+    /// Register before connecting. The first observer wins; past attempts and reconnections are omitted.
+    pub fn observe_connection_attempts(
+        &self,
+        observer: impl Fn(std::time::Duration, ConnectionAttemptOutcome) + Send + Sync + 'static,
+    ) {
+        if let Some(client) = &self.remote_client {
+            let _ = client.connection_observer.set(Arc::new(observer));
+        }
     }
 
     /// Subscribes to the current connection state for this remote environment.
@@ -962,6 +1031,19 @@ impl Environment {
         client.refresh_connection().await
     }
 
+    /// Permanently retires this remote environment's connection and cancels attempts to connect.
+    ///
+    /// Existing handles share the retirement. Concurrent callers wait for the same
+    /// cleanup, and reconnecting requires a new environment instance.
+    pub async fn retire_connection(&self) -> Result<(), ExecServerError> {
+        let client = self.remote_client.as_ref().ok_or_else(|| {
+            ExecServerError::Protocol(
+                "connection retirement requires a remote environment".to_owned(),
+            )
+        })?;
+        client.retire_connection().await
+    }
+
     /// Fetches uncached metadata, connecting or waiting for recovery as needed.
     // TODO: Remove after app-server migrates off of force_environment_info.
     #[tracing::instrument(
@@ -983,9 +1065,31 @@ impl Environment {
     ) -> Result<EnvironmentConfigReadResponse, ExecServerError> {
         match &self.remote_client {
             Some(client) => client.get().await?.read_environment_config(params).await,
-            None => read_environment_config(self.filesystem.as_ref(), params)
-                .await
-                .map_err(|error| ExecServerError::Protocol(error.to_string())),
+            None => {
+                read_environment_config(self.filesystem.as_ref(), params, /*prefer_mxc*/ None)
+                    .await
+                    .map_err(|error| ExecServerError::Protocol(error.to_string()))
+            }
+        }
+    }
+
+    /// Reads configuration with a timeout for the remote RPC once connected.
+    /// Remote transports without a reconnect strategy remain open after a timeout.
+    /// Local reads retain their existing behavior without a timeout.
+    pub async fn read_environment_config_with_timeout(
+        &self,
+        params: EnvironmentConfigReadParams,
+        rpc_timeout: Duration,
+    ) -> Result<EnvironmentConfigReadResponse, ExecServerError> {
+        match &self.remote_client {
+            Some(client) => {
+                client
+                    .get()
+                    .await?
+                    .read_environment_config_with_timeout(params, rpc_timeout)
+                    .await
+            }
+            None => self.read_environment_config(params).await,
         }
     }
 
@@ -996,9 +1100,18 @@ impl Environment {
     ) -> Result<CapabilityRootsDiscoverResponse, ExecServerError> {
         match &self.remote_client {
             Some(client) => {
-                let mut connection_state = client.subscribe_connection_state();
+                let connection_state = client.subscribe_connection_state();
                 let client = client.get().await?;
                 let discover = || async {
+                    if params.roots.iter().any(|root| {
+                        root.sandbox.as_ref().is_some_and(|sandbox| {
+                            sandbox.windows_sandbox_selection == crate::WindowsSandboxSelection::Mxc
+                        })
+                    }) {
+                        let info = client.environment_info().await?;
+                        crate::sandbox_selection::validate_remote_mxc(&info)
+                            .map_err(|error| ExecServerError::Protocol(error.to_string()))?;
+                    }
                     if params.roots.iter().any(|root| {
                         root.sandbox
                             .as_ref()
@@ -1016,37 +1129,8 @@ impl Environment {
                     }
                     client.discover_capability_roots(params.clone()).await
                 };
-                match discover().await {
-                    Err(error) if crate::client::is_retryable_recovery_error(&error) => {
-                        tracing::warn!(%error, "replaying capability discovery after executor recovery");
-                        let recovered =
-                            tokio::time::timeout(std::time::Duration::from_secs(8), async {
-                                loop {
-                                    match self.readiness_result() {
-                                        Some(Ok(())) => return Some(Ok(())),
-                                        Some(Err(error))
-                                            if !crate::client::is_retryable_recovery_error(
-                                                &error,
-                                            ) =>
-                                        {
-                                            return Some(Err(error));
-                                        }
-                                        Some(Err(_)) | None => {}
-                                    }
-                                    if connection_state.changed().await.is_err() {
-                                        return None;
-                                    }
-                                }
-                            })
-                            .await;
-                        match recovered {
-                            Ok(Some(Ok(()))) => discover().await,
-                            Ok(Some(Err(error))) => Err(error),
-                            Ok(None) | Err(_) => Err(error),
-                        }
-                    }
-                    response => response,
-                }
+                self.discover_with_recovery(connection_state, discover)
+                    .await
             }
             None => crate::discover_capability_roots(self.filesystem.as_ref(), params)
                 .await
@@ -1177,7 +1261,9 @@ mod tests {
     use crate::client_api::ExecServerTransportParams;
     use crate::client_api::StdioExecServerCommand;
     use crate::environment_provider::EnvironmentDefault;
+    use crate::environment_provider::EnvironmentProviderEntry;
     use crate::environment_provider::EnvironmentProviderSnapshot;
+    use codex_config::ScopedSkillsConfig;
     use codex_http_client::HttpClientFactory;
     use codex_http_client::OutboundProxyPolicy;
     use codex_utils_path_uri::PathUri;
@@ -1354,10 +1440,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_builds_from_snapshot() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![(
-                REMOTE_ENVIRONMENT_ID.to_string(),
-                prepared_websocket_environment(),
-            )],
+            environments: vec![EnvironmentProviderEntry {
+                id: REMOTE_ENVIRONMENT_ID.to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId(REMOTE_ENVIRONMENT_ID.to_string()),
             include_local: false,
         };
@@ -1385,7 +1472,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_empty_environment_id() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: false,
         };
@@ -1405,10 +1496,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_provider_supplied_local_environment() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![(
-                LOCAL_ENVIRONMENT_ID.to_string(),
-                prepared_websocket_environment(),
-            )],
+            environments: vec![EnvironmentProviderEntry {
+                id: LOCAL_ENVIRONMENT_ID.to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: false,
         };
@@ -1428,7 +1520,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_uses_explicit_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId("devbox".to_string()),
             include_local: true,
         };
@@ -1450,7 +1546,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_disables_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::Disabled,
             include_local: true,
         };
@@ -1474,7 +1574,11 @@ mod tests {
     #[tokio::test]
     async fn environment_manager_rejects_unknown_provider_default() {
         let snapshot = EnvironmentProviderSnapshot {
-            environments: vec![("devbox".to_string(), prepared_websocket_environment())],
+            environments: vec![EnvironmentProviderEntry {
+                id: "devbox".to_string(),
+                transport: prepared_websocket_environment(),
+                skills: Default::default(),
+            }],
             default: EnvironmentDefault::EnvironmentId("missing".to_string()),
             include_local: true,
         };
@@ -1613,6 +1717,25 @@ mod tests {
             .expect("second remote environment");
         assert!(second.is_remote());
         assert!(!Arc::ptr_eq(&first, &second));
+
+        let removed = manager
+            .remove_environment("executor-a")
+            .expect("removed remote environment");
+        assert!(Arc::ptr_eq(&second, &removed));
+        assert!(manager.get_environment("executor-a").is_none());
+        assert!(manager.remove_environment("executor-a").is_none());
+
+        manager
+            .upsert_environment(
+                "executor-a".to_string(),
+                "ws://127.0.0.1:8765".to_string(),
+                /*connect_timeout*/ None,
+            )
+            .expect("replacement remote environment");
+        let replacement = manager
+            .get_environment("executor-a")
+            .expect("registered replacement");
+        assert!(!Arc::ptr_eq(&removed, &replacement));
     }
 
     #[tokio::test]
@@ -1650,6 +1773,7 @@ mod tests {
             },
             /*local_runtime_paths*/ None,
             legacy_http_client_factory(),
+            ScopedSkillsConfig::default(),
         );
 
         assert_eq!(
@@ -1672,7 +1796,11 @@ mod tests {
         };
         let manager = EnvironmentManager::from_snapshot(
             EnvironmentProviderSnapshot {
-                environments: vec![("stdio".to_string(), transport)],
+                environments: vec![EnvironmentProviderEntry {
+                    id: "stdio".to_string(),
+                    transport,
+                    skills: Default::default(),
+                }],
                 default: EnvironmentDefault::Disabled,
                 include_local: false,
             },
@@ -1703,7 +1831,11 @@ mod tests {
         };
         let manager = EnvironmentManager::from_snapshot(
             EnvironmentProviderSnapshot {
-                environments: vec![("stdio".to_string(), transport)],
+                environments: vec![EnvironmentProviderEntry {
+                    id: "stdio".to_string(),
+                    transport,
+                    skills: Default::default(),
+                }],
                 default: EnvironmentDefault::Disabled,
                 include_local: false,
             },
@@ -1773,6 +1905,17 @@ mod tests {
         let environment = manager
             .get_environment("executor-a")
             .expect("first remote environment");
+        let retained_filesystem = environment.get_filesystem();
+        let (observed_tx, mut observed_rx) = tokio::sync::mpsc::unbounded_channel();
+        environment.observe_connection_attempts(move |_, outcome| {
+            observed_tx
+                .send(outcome)
+                .expect("record cancelled connection");
+        });
+        let _connection = timeout(Duration::from_secs(1), first_listener.accept())
+            .await
+            .expect("connection should start")
+            .expect("accept initial connection");
         let startup_abort = environment
             .startup_task
             .lock()
@@ -1803,6 +1946,12 @@ mod tests {
         })
         .await
         .expect("replacing the environment should cancel its startup task");
+        drop(retained_filesystem);
+        assert_eq!(
+            observed_rx.try_recv(),
+            Ok(super::ConnectionAttemptOutcome::Cancelled)
+        );
+        assert!(observed_rx.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -1899,7 +2048,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "exec-server rejected request (-32602): sandbox cwd URI `{sandbox_cwd}` is not valid on this exec-server host: {source}"
+                "exec-server rejected request (-32602): failed to prepare process sandbox: invalid sandbox policy cwd: {source}"
             )
         );
     }

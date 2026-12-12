@@ -28,12 +28,11 @@ use tracing::instrument;
 
 use super::AuthRequestTelemetryContext;
 use super::ModelClientSession;
+use super::OpenedModelResponse;
 use super::PendingUnauthorizedRetry;
 use super::RequestRouteTelemetry;
 use super::handle_unauthorized;
-use super::map_response_stream;
 use crate::client_common::Prompt;
-use crate::client_common::ResponseStream;
 
 /// Stands in for the real request path, which names the model
 /// (`models/{slug}:streamGenerateContent`) and so cannot be a constant. The
@@ -147,7 +146,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         effort: Option<ReasoningEffort>,
         inference_trace: &InferenceTraceContext,
-    ) -> Result<ResponseStream> {
+    ) -> Result<OpenedModelResponse> {
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -167,17 +166,14 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(super::ClientRouting::ConfiguredProvider)
                 .await?;
-            let transport = self.client.build_api_transport(
-                &client_setup.api_provider,
-                GEMINI_STREAM_ROUTE,
-                client_setup.redirect_policy,
-            )?;
+            let transport = client_setup.http_transport(GEMINI_STREAM_ROUTE)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
                 client_setup.agent_identity_telemetry.clone(),
                 pending_retry,
-            );
+            )
+            .map_err(|error| self.client.state.provider.map_api_error(error))?;
             let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
@@ -215,15 +211,16 @@ impl ModelClientSession {
                 Ok(stream) => {
                     let stream =
                         super::chat::resolve_chat_tool_calls(stream, tools.bindings.clone());
-                    let (stream, _) = map_response_stream(
+                    return Ok(OpenedModelResponse {
                         stream,
-                        session_telemetry.clone(),
-                        inference_trace_attempt,
-                        Arc::clone(&self.client.state.provider),
+                        wait_for_output: false,
+                        telemetry: session_telemetry.clone(),
+                        trace: inference_trace_attempt,
+                        client: Arc::clone(&self.client.state),
                         // These wires carry no Responses client_metadata for contributors to fill.
-                        Vec::new(),
-                    );
-                    return Ok(stream);
+                        interceptors: Vec::new(),
+                        continuation: None,
+                    });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if self

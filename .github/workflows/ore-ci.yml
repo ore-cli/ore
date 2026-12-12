@@ -40,11 +40,14 @@ permissions:
   contents: read
 
 jobs:
-  # Three upstream checks that were already portable: plain ubuntu runners, no
-  # secrets, no Bazel. All three are `workflow_call`-only, so they need a
-  # caller; upstream's was blocking-ci.yml, which this fork does not run. They
-  # are the only upstream workflows fork/workflows.allow keeps live, precisely
-  # because a reusable workflow must sit in .github/workflows/ to be callable.
+  # Two upstream checks that were already portable: plain ubuntu runners, no
+  # secrets, no Bazel. Both are `workflow_call`-only, so they need a caller;
+  # upstream's was blocking-ci.yml, which this fork does not run. They are the
+  # only upstream workflows fork/workflows.allow keeps live, precisely because
+  # a reusable workflow must sit in .github/workflows/ to be callable.
+  #
+  # blob-size was a third until rust-v0.177.0's Fence pin stopped starting on
+  # ore's runners; ore-blob-size.yml runs the same upstream script without it.
   #
   # blob-size is pull-request-only. On a push it diffs against the event's
   # "before" SHA, which is unreachable in the runner's clone whenever the
@@ -53,7 +56,7 @@ jobs:
   # always has a real merge base, which is where the check earns its keep.
   blob-size:
     if: github.event_name == 'pull_request'
-    uses: ./.github/workflows/blob-size-policy.yml
+    uses: ./.github/workflows/ore-blob-size.yml
   codespell:
     uses: ./.github/workflows/codespell.yml
   cargo-deny:
@@ -118,6 +121,13 @@ jobs:
       - name: Install libcap headers for codex-bwrap
         run: |
           set -euo pipefail
+          # The image's packages.microsoft.com source has answered 403 here,
+          # failing `apt-get update` for packages that all come from Ubuntu.
+          for f in /etc/apt/sources.list.d/*; do
+            if grep -q packages.microsoft.com "$f" 2>/dev/null; then
+              echo "dropping apt source $f"; sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libcap-dev
@@ -212,15 +222,25 @@ jobs:
     # the smaller `--tests` build on the same runner class.
     timeout-minutes: 150
     env:
-      # Debug info dominates link time and cache size across ~130 crates, and
-      # nothing in CI attaches a debugger. `line-tables-only` keeps the file and
-      # line in panic backtraces -- which is how a CI failure is actually read --
-      # and drops the variable and type DWARF that nothing here consumes.
+      # No debug info. Every test binary carries the line tables of everything
+      # it links, and there are hundreds of them: at rust-v0.161.0 the build
+      # took 76 GB of the ~108 GB "Make room for the build" leaves, and at
+      # rust-v0.177.0 it filled the disk -- the runner then cannot write its
+      # own log and is reported as "lost communication", logs and all.
+      # Upstream's test-archive job sets CARGO_PROFILE_CI_TEST_DEBUG=0 for the
+      # same reason. Nothing here sets RUST_BACKTRACE, so the line tables were
+      # never printed; a panic's own file:line does not need them.
       #
       # Set here rather than in [profile.test]: that is upstream's Cargo.toml,
       # and a CI-only build tweak has no business widening the fork's diff.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      # Two jobs, not the runner's four. With debug info off, disk held at
+      # rust-v0.177.0 (68 GB still free), but the shard linking the v8-carrying
+      # test binaries four at a time fell to 1.1 GB of memory available with
+      # the image's 3 GB of swap full, and was killed (exit 143) -- run
+      # 48924553391, test (4/4). At rust-v0.161.0 the low point was 10 GB.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -243,6 +263,12 @@ jobs:
       - name: Install test dependencies
         run: |
           set -euo pipefail
+          # As in clippy: nothing here comes from packages.microsoft.com.
+          for f in /etc/apt/sources.list.d/*; do
+            if grep -q packages.microsoft.com "$f" 2>/dev/null; then
+              echo "dropping apt source $f"; sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libcap-dev bubblewrap
@@ -342,6 +368,12 @@ jobs:
               args+=(-E "not ($filter)")
             fi
           fi
+          # Disk and memory headroom once a minute. A runner that fills its
+          # disk loses its log with it, so the last lines here are the record.
+          ( while sleep 60; do
+              printf 'headroom: disk %s free, ' "$(df -h / | awk 'NR == 2 {print $4}')"
+              free -m | awk '/^Mem:/ {m=$7} /^Swap:/ {s=$3} END {printf "memory %sM available, %sM swap used\n", m, s}'
+            done ) &
           cargo nextest run "${args[@]}" || rc=$?
           echo "disk after the test run:"; df -h / | tail -1
           exit "${rc:-0}"

@@ -4,18 +4,44 @@ use clap::Parser;
 use clap::ValueEnum;
 use codex_protocol::protocol::ThreadSource;
 use codex_utils_cli::CliConfigOverrides;
+use codex_utils_cli::CloudOptions;
 use codex_utils_cli::SharedCliOptions;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
     version,
+    mut_arg("cloud", |arg| arg.global(true)),
+    mut_arg("cloud_env", |arg| arg.global(true)),
     override_usage = "ore exec [OPTIONS] [PROMPT]\n       ore exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 pub struct Cli {
     /// Action to perform. If omitted, runs a new non-interactive session.
     #[command(subcommand)]
     pub command: Option<Command>,
+
+    #[command(flatten)]
+    pub cloud: CloudOptions,
+
+    /// Connect to an existing app server.
+    /// Explicit --model and -c model_reasoning_effort overrides update the remote thread
+    /// for this turn and subsequent turns; omitted settings are inherited from the server.
+    #[arg(
+        id = "exec_remote",
+        long = "remote",
+        value_name = "ADDR",
+        global = true
+    )]
+    pub remote: Option<String>,
+
+    /// Environment variable containing the remote WebSocket bearer token.
+    #[arg(
+        id = "exec_remote_auth_token_env",
+        long = "remote-auth-token-env",
+        value_name = "ENV_VAR",
+        global = true
+    )]
+    pub remote_auth_token_env: Option<String>,
 
     /// Error out when config.toml contains fields that are not recognized by this version of Ore.
     #[arg(long = "strict-config", global = true, default_value_t = false)]
@@ -37,6 +63,11 @@ pub struct Cli {
     #[arg(long = "skip-git-repo-check", global = true, default_value_t = false)]
     pub skip_git_repo_check: bool,
 
+    /// Save trust for this project and future chats, including MCP commands outside the sandbox.
+    /// Persists even with --ephemeral. Does not override an explicitly untrusted project.
+    #[arg(long, global = true)]
+    pub trust: bool,
+
     /// Run without persisting session files to disk.
     #[arg(long = "ephemeral", global = true, default_value_t = false)]
     pub ephemeral: bool,
@@ -50,6 +81,7 @@ pub struct Cli {
     pub ignore_rules: bool,
 
     /// Path to a JSON Schema file describing the model's final response shape.
+    /// Not supported with review.
     #[arg(long = "output-schema", value_name = "FILE", global = true)]
     pub output_schema: Option<PathBuf>,
 

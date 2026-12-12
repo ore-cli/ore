@@ -20,6 +20,17 @@ impl TranscriptView {
         motion: MotionMode,
         latest_navigation: &str,
     ) -> Option<TranscriptFooter> {
+        if let Some(mode) = &self.copy_mode {
+            return Some(TranscriptFooter {
+                text: vec![
+                    Line::from(format!("Copy {}", mode.label.to_lowercase())).bold(),
+                    navigation_line("↑/↓/j/k select · g/G ends · enter copy · esc close"),
+                ]
+                .into(),
+                cursor_column: None,
+                is_interactive: true,
+            });
+        }
         // A mouse-down anchor owns the gesture, but has no text to copy yet. Compare
         // source positions so movement across wrapping or padding is not a selection.
         let has_selected_text = self.selection.as_ref().is_some_and(|selection| {
@@ -37,7 +48,81 @@ impl TranscriptView {
                     },
                 ]
                 .into(),
-                cursor_column: self.selection.is_none().then_some(cursor),
+                cursor_column: Some(cursor),
+                is_interactive: true,
+            });
+        }
+        if let Some(footer) = self.dot_footer(width) {
+            return Some(footer);
+        }
+
+        if self.select_mode.is_some() {
+            let hints = if let Some(hints) = self.block_mark_hints() {
+                hints
+            } else if let Some(mark) = self.table_mark() {
+                let (full, short, minimal) =
+                    if mark.kind == super::select_mode::table::TableMarkKind::Text {
+                        (
+                            "arrows/hjkl move in cell · o swap · y copy · v/esc clear",
+                            "arrows move · y copy · esc clear",
+                            "y copy · esc clear",
+                        )
+                    } else {
+                        (
+                            concat!(
+                                "arrows/hjkl extend cells · tab expand to table",
+                                " · v mark text · o swap · y copy · esc clear"
+                            ),
+                            "arrows extend · v mark text · y copy",
+                            "v mark text · y copy",
+                        )
+                    };
+                [full, short, minimal, "esc clear"].map(str::to_owned)
+            } else if !has_selected_text
+                && let Some(label) = self.block_hint()
+                && let Some(mark) = self
+                    .disclosure
+                    .keymap
+                    .primary_hint(crate::keymap::KeymapContext::Pager, "mark_markdown")
+            {
+                let mark = mark.display_label();
+                [
+                    format!(
+                        "arrows/hjkl move · v mark text · V mark lines · {mark} mark {label} · / find · q close"
+                    ),
+                    format!("arrows move · {mark} mark {label} · v mark text"),
+                    format!("{mark} mark {label} · q close"),
+                    format!("{mark} mark {label}"),
+                ]
+            } else if has_selected_text {
+                let copy = crate::key_hint::ctrl(KeyCode::Char('c')).display_label();
+                [
+                    format!(
+                        "arrows/hjkl/w/b/e/shift+arrows move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V mark · o swap · / find · y/{copy} copy · enter copy & latest · esc clear · q close"
+                    ),
+                    format!(
+                        "arrows/hjkl move · o swap · y/{copy} copy · enter copy & latest · esc clear · q close"
+                    ),
+                    format!("y/{copy} copy · enter copy & latest · esc clear · q close"),
+                    "enter copy · q close".to_owned(),
+                ]
+            } else {
+                [
+                    "arrows/hjkl/w/b/e move · home/end/0/$/g/G/⌃home/⌃end ends · pgup/pgdn/⌃b/⌃f/⌃u/⌃d page · v/space/V/shift+arrows mark · / find · n/N next · enter/q/esc close"
+                        .to_owned(),
+                    "arrows/hjkl/w/b/e move · 0/$/g/G ends · v/space/V mark · / find · enter/q/esc close"
+                        .to_owned(),
+                    "arrows/hjkl move · v/space/V mark · / find · enter/q/esc close".to_owned(),
+                    "v mark · enter/q close".to_owned(),
+                ]
+            };
+            return Some(TranscriptFooter {
+                text: first_fitting_line(
+                    hints.iter().map(String::as_str).map(navigation_line),
+                    width,
+                )
+                .into(),
+                cursor_column: None,
                 is_interactive: true,
             });
         }
@@ -66,7 +151,14 @@ impl TranscriptView {
                 is_interactive: true,
             });
         }
-        if self.is_activity_focused() {
+        if self.search.is_reading() && !pending && !self.is_activity_focused() {
+            return Some(TranscriptFooter {
+                text: self.search.status_line(width, self.history).into(),
+                cursor_column: None,
+                is_interactive: false,
+            });
+        }
+        if self.is_activity_focused() && !pending {
             return self.disclosure_footer(width);
         }
         // Selection can pause following without hiding the current final row.
@@ -220,9 +312,25 @@ pub(super) fn navigation_line(navigation: &str) -> Line<'static> {
         }
         let action = [
             " copy & follow",
+            " copy & latest",
             " clear selection",
             " copy+↓",
+            " extend cells",
+            " extend",
+            " expand",
+            " shrink",
+            " move in cell",
+            " move",
+            " ends",
+            " page",
+            " mark",
+            " find",
+            " swap",
             " previous",
+            " accept",
+            " cancel",
+            " older",
+            " newer",
             " latest",
             " retry",
             " select",
@@ -236,6 +344,11 @@ pub(super) fn navigation_line(navigation: &str) -> Line<'static> {
         if let Some(action) = action {
             spans.extend(key_label_spans(&hint[..hint.len() - action.len()]));
             spans.push(action.dim());
+        } else if let Some(at) = hint.rfind(" mark ").or_else(|| hint.rfind(" expand to ")) {
+            // The Markdown target can be several words (e.g. "list item").
+            let (key, action) = hint.split_at(at);
+            spans.extend(key_label_spans(key));
+            spans.push(action.to_owned().dim());
         } else if hint == "esc" {
             spans.extend(key_label_spans(hint));
         } else {

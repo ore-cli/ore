@@ -1,0 +1,23 @@
+[package]
+name = "codex-statsig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[lints]
+workspace = true
+
+# ore: an inert stand-in for upstream's Statsig client. It keeps the public
+# API its callers use and nothing else -- no SDK, no HTTP, no telemetry.
+[dependencies]
+codex-backend-client = { workspace = true }
+codex-http-client = { workspace = true }
+codex-model-provider = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

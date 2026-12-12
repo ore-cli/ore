@@ -66,6 +66,7 @@ pub(crate) fn spawn_chat_stream(
         rx_event,
         upstream_request_id,
         interrupt: None,
+        routing_affinity: None,
     }
 }
 
@@ -151,6 +152,8 @@ pub async fn process_chat_sse<S>(
                 call_id: id.unwrap_or_else(|| format!("tool-call-{index}")),
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             };
             let _ = tx_event.send(Ok(ResponseEvent::OutputItemDone(item))).await;
         }
@@ -198,6 +201,7 @@ pub async fn process_chat_sse<S>(
                 token_usage,
                 end_turn,
                 usage_metadata: None,
+                reasoning_removals: None,
             }))
             .await;
     }
@@ -537,6 +541,8 @@ async fn append_assistant_text(
             content: vec![],
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         };
         *assistant_item = Some(item.clone());
         let _ = tx_event
@@ -545,7 +551,11 @@ async fn append_assistant_text(
     }
 
     if let Some(ResponseItem::Message { content, .. }) = assistant_item {
-        content.push(ContentItem::OutputText { text: text.clone() });
+        content.push(ContentItem::OutputText {
+            text: text.clone(),
+            annotations: None,
+            logprobs: None,
+        });
         let _ = tx_event
             .send(Ok(ResponseEvent::OutputTextDelta(text.clone())))
             .await;

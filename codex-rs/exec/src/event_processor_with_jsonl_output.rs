@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -10,18 +11,21 @@ use codex_app_server_protocol::McpToolCallStatus;
 use codex_app_server_protocol::PatchApplyStatus;
 use codex_app_server_protocol::PatchChangeKind;
 use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SubAgentActivityKind;
 use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::WebSearchAction as ApiWebSearchAction;
 use codex_core::config::Config;
+use codex_exec_server::BoundOutput;
 use codex_protocol::models::WebSearchAction;
 use codex_protocol::protocol::SessionConfiguredEvent;
+use codex_utils_path_uri::PathUri;
 use serde_json::json;
 
 pub use crate::event_processor::CodexStatus;
 use crate::event_processor::EventProcessor;
-use crate::event_processor::handle_last_message;
 use crate::exec_events::AgentMessageItem;
 use crate::exec_events::CollabAgentState;
 use crate::exec_events::CollabAgentStatus;
@@ -57,13 +61,16 @@ use crate::exec_events::Usage;
 use crate::exec_events::WebSearchItem;
 
 pub struct EventProcessorWithJsonOutput {
+    output: crate::event_processor::ExecOutput,
     last_message_path: Option<PathBuf>,
     next_item_id: AtomicU64,
     raw_to_exec_item_id: HashMap<String, String>,
+    spawned_thread_ids: HashSet<String>,
     running_todo_list: Option<RunningTodoList>,
     last_total_token_usage: Option<ThreadTokenUsage>,
     last_critical_error: Option<ThreadErrorEvent>,
     final_message: Option<String>,
+    last_agent_message_id: Option<String>,
     emit_final_message_on_shutdown: bool,
 }
 
@@ -82,13 +89,16 @@ pub struct CollectedThreadEvents {
 impl EventProcessorWithJsonOutput {
     pub fn new(last_message_path: Option<PathBuf>) -> Self {
         Self {
+            output: Default::default(),
             last_message_path,
             next_item_id: AtomicU64::new(0),
             raw_to_exec_item_id: HashMap::new(),
+            spawned_thread_ids: HashSet::new(),
             running_todo_list: None,
             last_total_token_usage: None,
             last_critical_error: None,
             final_message: None,
+            last_agent_message_id: None,
             emit_final_message_on_shutdown: false,
         }
     }
@@ -101,18 +111,15 @@ impl EventProcessorWithJsonOutput {
         format!("item_{}", self.next_item_id.fetch_add(1, Ordering::SeqCst))
     }
 
-    #[allow(clippy::print_stdout)]
-    fn emit(&self, event: ThreadEvent) {
-        println!(
-            "{}",
-            serde_json::to_string(&event).unwrap_or_else(|err| {
-                json!({
-                    "type": "error",
-                    "message": format!("failed to serialize exec json event: {err}"),
-                })
-                .to_string()
+    fn emit(&mut self, event: ThreadEvent) {
+        let line = serde_json::to_string(&event).unwrap_or_else(|err| {
+            json!({
+                "type": "error",
+                "message": format!("failed to serialize exec json event: {err}"),
             })
-        );
+            .to_string()
+        });
+        self.output.stdout(line);
     }
 
     fn usage_from_last_total(&self) -> Usage {
@@ -141,15 +148,15 @@ impl EventProcessorWithJsonOutput {
     }
 
     fn map_item_with_id(
-        item: ThreadItem,
+        item: ThreadItemPayload,
         make_id: impl FnOnce() -> String,
     ) -> Option<ExecThreadItem> {
         match item {
-            ThreadItem::AgentMessage { text, .. } => Some(ExecThreadItem {
+            ThreadItemPayload::AgentMessage { text, phase, .. } => Some(ExecThreadItem {
                 id: make_id(),
-                details: ThreadItemDetails::AgentMessage(AgentMessageItem { text }),
+                details: ThreadItemDetails::AgentMessage(AgentMessageItem { text, phase }),
             }),
-            ThreadItem::Reasoning { summary, .. } => {
+            ThreadItemPayload::Reasoning { summary, .. } => {
                 let text = summary.join("\n");
                 if text.trim().is_empty() {
                     return None;
@@ -159,7 +166,7 @@ impl EventProcessorWithJsonOutput {
                     details: ThreadItemDetails::Reasoning(ReasoningItem { text }),
                 })
             }
-            ThreadItem::CommandExecution {
+            ThreadItemPayload::CommandExecution {
                 command,
                 aggregated_output,
                 exit_code,
@@ -179,7 +186,7 @@ impl EventProcessorWithJsonOutput {
                     },
                 }),
             }),
-            ThreadItem::FileChange {
+            ThreadItemPayload::FileChange {
                 changes, status, ..
             } => Some(ExecThreadItem {
                 id: make_id(),
@@ -204,7 +211,7 @@ impl EventProcessorWithJsonOutput {
                     },
                 }),
             }),
-            ThreadItem::McpToolCall {
+            ThreadItemPayload::McpToolCall {
                 server,
                 tool,
                 status,
@@ -233,7 +240,7 @@ impl EventProcessorWithJsonOutput {
                     }),
                 }),
             }),
-            ThreadItem::CollabAgentToolCall {
+            ThreadItemPayload::CollabAgentToolCall {
                 tool,
                 sender_thread_id,
                 receiver_thread_ids,
@@ -300,10 +307,10 @@ impl EventProcessorWithJsonOutput {
                     },
                 }),
             }),
-            ThreadItem::WebSearch(item) => Some(ExecThreadItem {
+            ThreadItemPayload::WebSearch(item) => Some(ExecThreadItem {
                 id: make_id(),
                 details: ThreadItemDetails::WebSearch(WebSearchItem {
-                    id: item.id,
+                    call_id: item.id,
                     query: item.query,
                     action: match item.action {
                         Some(ApiWebSearchAction::Search { query, queries }) => {
@@ -340,9 +347,9 @@ impl EventProcessorWithJsonOutput {
             .unwrap_or_else(|| self.next_item_id())
     }
 
-    fn map_started_item(&mut self, item: ThreadItem) -> Option<ExecThreadItem> {
+    fn map_started_item(&mut self, item: ThreadItemPayload) -> Option<ExecThreadItem> {
         match item {
-            ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. } => None,
+            ThreadItemPayload::AgentMessage { .. } | ThreadItemPayload::Reasoning { .. } => None,
             other => {
                 let raw_id = other.id().to_string();
                 Self::map_item_with_id(other, || self.started_item_id(&raw_id))
@@ -350,14 +357,17 @@ impl EventProcessorWithJsonOutput {
         }
     }
 
-    fn map_completed_item_mut(&mut self, item: ThreadItem) -> Option<ExecThreadItem> {
-        if let ThreadItem::Reasoning { summary, .. } = &item
+    fn map_completed_item_mut(&mut self, item: ThreadItemPayload) -> Option<ExecThreadItem> {
+        if let ThreadItemPayload::Reasoning { summary, .. } = &item
             && summary.join("\n").trim().is_empty()
         {
             return None;
         }
+        if let ThreadItemPayload::AgentMessage { id, .. } = &item {
+            self.last_agent_message_id = Some(id.clone());
+        }
         match &item {
-            ThreadItem::AgentMessage { .. } | ThreadItem::Reasoning { .. } => {
+            ThreadItemPayload::AgentMessage { .. } | ThreadItemPayload::Reasoning { .. } => {
                 Self::map_item_with_id(item, || self.next_item_id())
             }
             other => {
@@ -367,34 +377,63 @@ impl EventProcessorWithJsonOutput {
         }
     }
 
-    fn reconcile_unfinished_started_items(
-        &mut self,
-        turn_items: &[ThreadItem],
-    ) -> Vec<ThreadEvent> {
-        turn_items
-            .iter()
-            .filter_map(|item| {
-                let raw_id = item.id().to_string();
-                if !self.raw_to_exec_item_id.contains_key(&raw_id) {
-                    return None;
-                }
-                self.map_completed_item_mut(item.clone())
-                    .map(|item| ThreadEvent::ItemCompleted(ItemCompletedEvent { item }))
-            })
-            .collect()
+    // V2 reports Started only after the child exists. Emit the pair together on
+    // first sight because cancellation can prevent the second notification.
+    fn collect_spawn(&mut self, thread_id: &str, item: &ThreadItem, events: &mut Vec<ThreadEvent>) {
+        let ThreadItemPayload::SubAgentActivity {
+            kind: SubAgentActivityKind::Started,
+            agent_thread_id,
+            ..
+        } = &item.payload
+        else {
+            return;
+        };
+        if !self.spawned_thread_ids.insert(agent_thread_id.clone()) {
+            return;
+        }
+
+        let id = self.next_item_id();
+        let item = |status| ExecThreadItem {
+            id: id.clone(),
+            details: ThreadItemDetails::CollabToolCall(CollabToolCallItem {
+                tool: CollabTool::SpawnAgent,
+                sender_thread_id: thread_id.to_owned(),
+                receiver_thread_ids: vec![agent_thread_id.clone()],
+                prompt: None,
+                agents_states: HashMap::new(),
+                status,
+            }),
+        };
+        events.push(ThreadEvent::ItemStarted(ItemStartedEvent {
+            item: item(CollabToolCallStatus::InProgress),
+        }));
+        events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent {
+            item: item(CollabToolCallStatus::Completed),
+        }));
     }
 
-    fn final_message_from_turn_items(items: &[ThreadItem]) -> Option<String> {
+    fn recover_final_message(
+        &mut self,
+        events: &mut Vec<ThreadEvent>,
+        items: &[impl std::borrow::Borrow<ThreadItemPayload>],
+    ) -> Option<String> {
         items
             .iter()
             .rev()
-            .find_map(|item| match item {
-                ThreadItem::AgentMessage { text, .. } => Some(text.clone()),
+            .find_map(|item| match item.borrow() {
+                ThreadItemPayload::AgentMessage { id, text, .. } => {
+                    if self.last_agent_message_id.as_ref() != Some(id)
+                        && let Some(item) = self.map_completed_item_mut(item.borrow().clone())
+                    {
+                        events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+                    }
+                    Some(text.clone())
+                }
                 _ => None,
             })
             .or_else(|| {
-                items.iter().rev().find_map(|item| match item {
-                    ThreadItem::Plan { text, .. } => Some(text.clone()),
+                items.iter().rev().find_map(|item| match item.borrow() {
+                    ThreadItemPayload::Plan { text, .. } => Some(text.clone()),
                     _ => None,
                 })
             })
@@ -475,17 +514,17 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::ItemStarted(notification) => {
-                if let Some(item) = self.map_started_item(notification.item) {
+                self.collect_spawn(&notification.thread_id, &notification.item, &mut events);
+                if let Some(item) = self.map_started_item(notification.item.payload) {
                     events.push(ThreadEvent::ItemStarted(ItemStartedEvent { item }));
                 }
                 CodexStatus::Running
             }
             ServerNotification::ItemCompleted(notification) => {
-                if let Some(item) = self.map_completed_item_mut(notification.item) {
-                    if let ThreadItemDetails::AgentMessage(AgentMessageItem { text }) =
-                        &item.details
-                    {
-                        self.final_message = Some(text.clone());
+                self.collect_spawn(&notification.thread_id, &notification.item, &mut events);
+                if let Some(item) = self.map_completed_item_mut(notification.item.payload) {
+                    if let ThreadItemDetails::AgentMessage(message) = &item.details {
+                        self.final_message = Some(message.text.clone());
                     }
                     events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
                 }
@@ -521,11 +560,18 @@ impl EventProcessorWithJsonOutput {
                         },
                     }));
                 }
-                events.extend(self.reconcile_unfinished_started_items(&notification.turn.items));
+                for item in &notification.turn.items {
+                    self.collect_spawn(&notification.thread_id, item, &mut events);
+                    if self.raw_to_exec_item_id.contains_key(item.id())
+                        && let Some(item) = self.map_completed_item_mut(item.payload.clone())
+                    {
+                        events.push(ThreadEvent::ItemCompleted(ItemCompletedEvent { item }));
+                    }
+                }
                 match notification.turn.status {
                     TurnStatus::Completed => {
                         if let Some(final_message) =
-                            Self::final_message_from_turn_items(notification.turn.items.as_slice())
+                            self.recover_final_message(&mut events, &notification.turn.items)
                         {
                             self.final_message = Some(final_message);
                         }
@@ -592,6 +638,7 @@ impl EventProcessorWithJsonOutput {
                 CodexStatus::Running
             }
             ServerNotification::TurnStarted(_) => {
+                self.spawned_thread_ids.clear();
                 events.push(ThreadEvent::TurnStarted(TurnStartedEvent {}));
                 CodexStatus::Running
             }
@@ -603,13 +650,24 @@ impl EventProcessorWithJsonOutput {
 }
 
 impl EventProcessor for EventProcessorWithJsonOutput {
+    fn output(&mut self) -> &mut crate::event_processor::ExecOutput {
+        &mut self.output
+    }
+
     fn print_config_summary(
         &mut self,
         _: &Config,
         _: &str,
         session_configured: &SessionConfiguredEvent,
+        _: &[PathUri],
     ) {
         self.emit(Self::thread_started_event(session_configured));
+    }
+
+    fn print_thread_started(&mut self, thread_id: &str) {
+        self.emit(ThreadEvent::ThreadStarted(ThreadStartedEvent {
+            thread_id: thread_id.to_owned(),
+        }));
     }
 
     fn process_server_notification(&mut self, notification: ServerNotification) -> CodexStatus {
@@ -628,12 +686,14 @@ impl EventProcessor for EventProcessorWithJsonOutput {
         collected.status
     }
 
-    fn print_final_output(&mut self) {
+    fn print_final_output(&mut self, output: Option<BoundOutput>) -> anyhow::Result<()> {
         if self.emit_final_message_on_shutdown
-            && let Some(path) = self.last_message_path.as_deref()
+            && let (Some(path), Some(file)) = (self.last_message_path.as_deref(), output)
         {
-            handle_last_message(self.final_message.as_deref(), path);
+            self.output
+                .handle_last_message(self.final_message.as_deref(), path, file)?;
         }
+        Ok(())
     }
 }
 

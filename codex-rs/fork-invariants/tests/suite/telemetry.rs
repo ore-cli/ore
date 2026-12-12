@@ -6,6 +6,7 @@
 //! `config/src/types.rs` and `otel/src/config.rs`.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 
 use codex_analytics::AnalyticsEventsClient;
@@ -187,17 +188,16 @@ async fn otel_exporters_resolve_to_none_when_the_config_is_silent() {
 /// re-runs this crate with `--cargo-profile release`.
 #[test]
 fn a_statsig_metrics_exporter_installs_no_otel_provider() {
-    let codex_home = TempDir::new().expect("tempdir");
     let settings = OtelSettings {
+        headers_helper: None,
         environment: "fork-invariants".to_string(),
         service_name: "fork-invariants".to_string(),
         service_version: "0.0.0".to_string(),
-        codex_home: codex_home.path().to_path_buf(),
         exporter: OtelExporter::None,
         trace_exporter: OtelExporter::None,
         metrics_exporter: OtelExporter::Statsig,
         runtime_metrics: false,
-        span_attributes: BTreeMap::new(),
+        span_attributes: HashMap::new(),
         tracestate: BTreeMap::new(),
         http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     };
@@ -234,11 +234,14 @@ async fn the_analytics_client_never_posts_under_the_resolved_flag() {
 
     assert!(!client.is_enabled());
     // The plugin path is the one that also fired for API-key auth upstream.
-    client.track_plugin_installed(PluginTelemetryMetadata {
-        plugin_id: None,
-        remote_plugin_id: None,
-        capability_summary: None,
-    });
+    client.track_plugin_installed(
+        PluginTelemetryMetadata {
+            plugin_id: None,
+            remote_plugin_id: None,
+            capability_summary: None,
+        }
+        .into(),
+    );
     client.flush().await;
 
     assert!(

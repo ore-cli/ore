@@ -1,8 +1,7 @@
 ---
 source: tui/src/chatwidget/tests/guardian.rs
-expression: normalize_snapshot_paths(term.backend().vt100().screen().contents())
+expression: normalize_working_snapshot(term.backend().vt100().screen().contents())
 ---
-
 
 
 
@@ -18,3 +17,4 @@ expression: normalize_snapshot_paths(term.backend().vt100().screen().contents())
 › Ask Ore to do anything
 
   GPT-5.6-Sol default · /tmp/project
+  ? for shortcuts

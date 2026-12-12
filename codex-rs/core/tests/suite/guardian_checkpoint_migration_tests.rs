@@ -1,6 +1,7 @@
 //! Checkpoint replay preserves retained evidence across migration and independent review rollback.
 //! A retired managed opt-out cannot disable capture or later checkpoint promotion.
 
+use codex_protocol::protocol::TurnEnvironmentSelection;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -28,6 +29,7 @@ use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::LoadThreadHistoryParams;
+use core_test_support::AnswerPrompt;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::TestCodex;
@@ -73,7 +75,12 @@ pub(super) async fn resume(
     Ok(test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(environments),
+            environments: Some(
+                environments
+                    .into_iter()
+                    .map(TurnEnvironmentSelection::into_request)
+                    .collect(),
+            ),
             initial_history: InitialHistory::Resumed(ResumedHistory {
                 history_revision: None,
                 conversation_id: thread_id,
@@ -274,12 +281,12 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
     })
     .await;
     thread
-        .submit(Op::UserInputAnswer {
-            id: question.turn_id.clone(),
-            response: serde_json::from_value(json!({
+        .answer_question(
+            &question,
+            serde_json::from_value(json!({
                 "answers": {"publish": {"answers": ["Private"]}}
             }))?,
-        })
+        )
         .await?;
     finish_turn(&thread).await;
     let before_compaction = saved_history(&test, &thread).await?;

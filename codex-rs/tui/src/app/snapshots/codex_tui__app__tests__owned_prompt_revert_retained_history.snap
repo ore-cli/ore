@@ -2,14 +2,14 @@
 source: tui/src/app/tests.rs
 expression: transcript
 ---
+  /init - create an AGENTS.md file with instructions for Ore
+  /status - show current session configuration
   /permissions - choose what Ore is allowed to do
   /model - choose what model and reasoning effort to use
   /review - review any changes and find issues
 
 
 › retained prompt
-
-
 
   [Image #1]
   [Image #2]

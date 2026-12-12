@@ -546,7 +546,7 @@ impl Dropped {
 
 fn joined_text(content: &[ContentItem]) -> String {
     content.iter().fold(String::new(), |mut acc, item| {
-        if let ContentItem::InputText { text } | ContentItem::OutputText { text } = item {
+        if let ContentItem::InputText { text } | ContentItem::OutputText { text, .. } = item {
             acc.push_str(text);
         }
         acc
@@ -557,7 +557,7 @@ fn input_blocks(content: &[ContentItem], dropped: &mut Dropped) -> Vec<Value> {
     let mut blocks = Vec::with_capacity(content.len());
     for item in content {
         match item {
-            ContentItem::InputText { text } | ContentItem::OutputText { text } => {
+            ContentItem::InputText { text } | ContentItem::OutputText { text, .. } => {
                 // Anthropic rejects an empty-string text block.
                 if !text.is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
@@ -588,7 +588,13 @@ fn image_block(image_url: &str) -> Value {
         return json!({"type": "image", "source": {"type": "url", "url": image_url}});
     }
 
-    match load_data_url_for_prompt(image_url, PromptImageMode::ResizeToFit) {
+    match load_data_url_for_prompt(
+        image_url,
+        PromptImageMode::ResizeToFit,
+        // The sanitizing decoder is a core feature flag these encoders cannot see;
+        // the default is what they decoded with before rust-v0.171.0.
+        codex_utils_image::PromptImageDecoder::default(),
+    ) {
         Ok(image) => json!({
             "type": "image",
             "source": {
@@ -1056,6 +1062,8 @@ mod tests {
             content,
             phase: None,
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
+            status: None,
         }
     }
 
@@ -1073,6 +1081,8 @@ mod tests {
             "assistant",
             vec![ContentItem::OutputText {
                 text: text.to_string(),
+                annotations: None,
+                logprobs: None,
             }],
         )
     }
@@ -1095,6 +1105,8 @@ mod tests {
             call_id: call_id.to_string(),
             internal_chat_message_metadata_passthrough: None,
             encrypted_function_args: None,
+            encrypted_content: None,
+            status: None,
         }
     }
 
@@ -1122,6 +1134,7 @@ mod tests {
                 user: None,
             }),
             internal_chat_message_metadata_passthrough: None,
+            encrypted_content: None,
         }
     }
 
@@ -1409,7 +1422,9 @@ mod tests {
                     text: "transcribe this".to_string(),
                 },
                 ContentItem::InputAudio {
-                    audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    audio: codex_protocol::models::AudioReference::Inline {
+                        audio_url: "data:audio/wav;base64,AAAA".to_string(),
+                    },
                 },
             ],
         )]);
@@ -1483,6 +1498,8 @@ mod tests {
                 call_id: "call-1".to_string(),
                 internal_chat_message_metadata_passthrough: None,
                 encrypted_function_args: None,
+                encrypted_content: None,
+                status: None,
             },
             function_output("call-1", "none"),
             ResponseItem::CustomToolCall {
@@ -1493,6 +1510,7 @@ mod tests {
                 namespace: Some("mcp__editor".to_string()),
                 input: "*** Begin Patch".to_string(),
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
             },
             ResponseItem::CustomToolCallOutput {
                 id: None,
@@ -1591,6 +1609,7 @@ mod tests {
                 status: None,
                 action: None,
                 internal_chat_message_metadata_passthrough: None,
+                encrypted_content: None,
             },
             ResponseItem::CompactionTrigger {},
             ResponseItem::Other,

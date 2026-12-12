@@ -32,21 +32,47 @@ use tracing::warn;
 
 use super::AuthRequestTelemetryContext;
 use super::ModelClientSession;
+use super::OpenedModelResponse;
 use super::PendingUnauthorizedRetry;
 use super::RESPONSE_STREAM_CHANNEL_CAPACITY;
 use super::RequestRouteTelemetry;
 use super::handle_unauthorized;
-use super::map_response_stream;
 use crate::client_common::Prompt;
-use crate::client_common::ResponseStream;
 
 const CHAT_COMPLETIONS_ENDPOINT: &str = "/chat/completions";
+
+/// The `reasoning_effort` a turn sends.
+///
+/// A level the model publishes goes out as spelled: the list came from the
+/// gateway's `/model/info` or a catalog that states what this deployment
+/// accepts, so clamping one of its own levels would quietly downgrade a
+/// selection the picker showed as honoured. Ultra and Persistent are client
+/// modes rather than levels, so publishing them does not make them a wire
+/// value. Everything else falls back to the stock spellings.
+fn chat_wire_effort<'a>(
+    model_info: &ModelInfo,
+    effort: Option<&'a ReasoningEffortConfig>,
+) -> Option<&'a str> {
+    let effort = effort?;
+    let published = model_info
+        .supported_reasoning_levels
+        .iter()
+        .any(|preset| preset.effort == *effort);
+    let is_mode = matches!(
+        effort,
+        ReasoningEffortConfig::Ultra | ReasoningEffortConfig::Persistent
+    );
+    if published && !is_mode {
+        return Some(effort.as_str());
+    }
+    stock_chat_effort(effort)
+}
 
 /// Effort spellings the Chat Completions `reasoning_effort` parameter accepts.
 /// The remaining `ReasoningEffort` variants are Responses-only, so they clamp
 /// to the nearest accepted level or omit the field.
-fn chat_wire_effort(effort: Option<&ReasoningEffortConfig>) -> Option<&'static str> {
-    match effort? {
+fn stock_chat_effort(effort: &ReasoningEffortConfig) -> Option<&'static str> {
+    match effort {
         ReasoningEffortConfig::None => Some("none"),
         ReasoningEffortConfig::Minimal => Some("minimal"),
         ReasoningEffortConfig::Low => Some("low"),
@@ -129,7 +155,7 @@ impl ModelClientSession {
         session_telemetry: &SessionTelemetry,
         effort: Option<ReasoningEffortConfig>,
         inference_trace: &InferenceTraceContext,
-    ) -> Result<ResponseStream> {
+    ) -> Result<OpenedModelResponse> {
         let auth_manager = self.client.state.provider.auth_manager();
         let mut auth_recovery = auth_manager
             .as_ref()
@@ -150,17 +176,14 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(super::ClientRouting::ConfiguredProvider)
                 .await?;
-            let transport = self.client.build_api_transport(
-                &client_setup.api_provider,
-                CHAT_COMPLETIONS_ENDPOINT,
-                client_setup.redirect_policy,
-            )?;
+            let transport = client_setup.http_transport(CHAT_COMPLETIONS_ENDPOINT)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
                 client_setup.agent_identity_telemetry.clone(),
                 pending_retry,
-            );
+            )
+            .map_err(|error| self.client.state.provider.map_api_error(error))?;
             let (request_telemetry, sse_telemetry) = Self::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
@@ -189,7 +212,7 @@ impl ModelClientSession {
                     prompt.output_schema.as_ref(),
                     prompt.output_schema_strict,
                     /*max_tokens*/ None,
-                    chat_wire_effort(effort.as_ref()),
+                    chat_wire_effort(model_info, effort.as_ref()),
                     cache_policy,
                 )
                 .await;
@@ -197,15 +220,16 @@ impl ModelClientSession {
             match stream_result {
                 Ok(stream) => {
                     let stream = resolve_chat_tool_calls(stream, chat_tools.bindings.clone());
-                    let (stream, _) = map_response_stream(
+                    return Ok(OpenedModelResponse {
                         stream,
-                        session_telemetry.clone(),
-                        inference_trace_attempt,
-                        Arc::clone(&self.client.state.provider),
+                        wait_for_output: false,
+                        telemetry: session_telemetry.clone(),
+                        trace: inference_trace_attempt,
+                        client: Arc::clone(&self.client.state),
                         // These wires carry no Responses client_metadata for contributors to fill.
-                        Vec::new(),
-                    );
-                    return Ok(stream);
+                        interceptors: Vec::new(),
+                        continuation: None,
+                    });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
                     if self
@@ -289,6 +313,7 @@ pub(super) fn resolve_chat_tool_calls(
     }
 
     let codex_api::ResponseStream {
+        routing_affinity,
         mut rx_event,
         upstream_request_id,
         interrupt,
@@ -308,6 +333,7 @@ pub(super) fn resolve_chat_tool_calls(
         }
     });
     codex_api::ResponseStream {
+        routing_affinity,
         rx_event: rx,
         upstream_request_id,
         interrupt,
@@ -323,6 +349,7 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
         encrypted_function_args,
         call_id,
         internal_chat_message_metadata_passthrough,
+        ..
     } = item
     else {
         return item;
@@ -336,6 +363,8 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
             encrypted_function_args,
             call_id,
             internal_chat_message_metadata_passthrough,
+            encrypted_content: None,
+            status: None,
         };
     };
 
@@ -348,6 +377,8 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
             encrypted_function_args,
             call_id,
             internal_chat_message_metadata_passthrough,
+            encrypted_content: None,
+            status: None,
         },
         // The body was carried as `{"input": "<body>"}`; the handler wants it raw.
         ChatToolKind::Freeform => {
@@ -367,6 +398,7 @@ fn rebind_tool_call(item: ResponseItem, bindings: &ChatToolBindings) -> Response
                 namespace: binding.tool_name.namespace.clone(),
                 input,
                 internal_chat_message_metadata_passthrough,
+                encrypted_content: None,
             }
         }
     }
@@ -378,8 +410,23 @@ mod tests {
     use http::StatusCode;
     use pretty_assertions::assert_eq;
 
+    fn publishing(slug: &str, levels: Vec<ReasoningEffortConfig>) -> ModelInfo {
+        let mut info = model(slug);
+        info.supported_reasoning_levels = levels
+            .into_iter()
+            .map(
+                |effort| codex_protocol::openai_models::ReasoningEffortPreset {
+                    effort,
+                    description: String::new(),
+                },
+            )
+            .collect();
+        info
+    }
+
     #[test]
     fn responses_only_efforts_clamp_or_omit_on_the_chat_wire() {
+        let unpublished = publishing("kimi-k2", Vec::new());
         for (effort, expected) in [
             (ReasoningEffortConfig::None, Some("none")),
             (ReasoningEffortConfig::Minimal, Some("minimal")),
@@ -389,12 +436,54 @@ mod tests {
             (ReasoningEffortConfig::XHigh, Some("high")),
             (ReasoningEffortConfig::Ultra, Some("high")),
             (ReasoningEffortConfig::Max, Some("high")),
+            (ReasoningEffortConfig::Persistent, None),
             (ReasoningEffortConfig::Custom("bespoke".to_string()), None),
         ] {
-            assert_eq!(chat_wire_effort(Some(&effort)), expected, "{effort:?}");
+            assert_eq!(
+                chat_wire_effort(&unpublished, Some(&effort)),
+                expected,
+                "{effort:?}"
+            );
         }
 
-        assert_eq!(chat_wire_effort(None), None);
+        assert_eq!(chat_wire_effort(&unpublished, None), None);
+    }
+
+    /// A LiteLLM `/model/info` listing `xhigh` for Qwen3.8-27B is what puts
+    /// xhigh in the picker; the request has to carry the same level.
+    #[test]
+    fn a_level_the_model_publishes_reaches_the_wire_as_spelled() {
+        let qwen = publishing(
+            "Qwen3.8-27B",
+            vec![
+                ReasoningEffortConfig::Low,
+                ReasoningEffortConfig::Medium,
+                ReasoningEffortConfig::XHigh,
+                ReasoningEffortConfig::Max,
+                ReasoningEffortConfig::Custom("bespoke".to_string()),
+                ReasoningEffortConfig::Ultra,
+                ReasoningEffortConfig::Persistent,
+            ],
+        );
+        for (effort, expected) in [
+            (ReasoningEffortConfig::XHigh, Some("xhigh")),
+            (ReasoningEffortConfig::Max, Some("max")),
+            (
+                ReasoningEffortConfig::Custom("bespoke".to_string()),
+                Some("bespoke"),
+            ),
+            // A level the model did not publish still clamps.
+            (ReasoningEffortConfig::High, Some("high")),
+            // Modes stay off the wire even when the catalog lists them.
+            (ReasoningEffortConfig::Ultra, Some("high")),
+            (ReasoningEffortConfig::Persistent, None),
+        ] {
+            assert_eq!(
+                chat_wire_effort(&qwen, Some(&effort)),
+                expected,
+                "{effort:?}"
+            );
+        }
     }
 
     fn model(slug: &str) -> ModelInfo {

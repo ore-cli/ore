@@ -1,0 +1,11 @@
+---
+source: tui/src/app/tests.rs
+expression: "format!(\"{composer}\\n\\n{exit}\")"
+---
+› Ask Ore to do anything
+
+  GPT-6.2-Sol default · /tmp/project · child-0 [worker]
+  ← for agents · ? for shortcuts
+
+To continue this session, run:
+  ore resume CHILD_ID

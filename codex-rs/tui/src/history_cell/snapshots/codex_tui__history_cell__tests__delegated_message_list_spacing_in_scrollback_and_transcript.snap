@@ -1,0 +1,20 @@
+---
+source: tui/src/history_cell/tests.rs
+expression: "format!(\"Scrollback\\n{scrollback}\\n\\nRedrawable transcript\\n{transcript}\")"
+---
+Scrollback
+• Sent by Ore from task other
+  • One
+  • This item has enough words
+    to wrap
+
+  • Three
+
+Redrawable transcript
+• Sent by Ore from task other
+  • One
+
+  • This item has enough words
+    to wrap
+
+  • Three

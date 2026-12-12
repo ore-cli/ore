@@ -8,14 +8,16 @@ expression: "render_bottom_popup(&app.chat_widget,\n96).replace(&format!(\"{proj
       Tasks                                           │ Task details
   /tmp/project  1                                     │
   › ● Check startup performance                       │ Check startup performance
-                                                      │ ● Working
+      Working                                         │ ● Working
                                                       │
-                                                      │ Latest activity
-                                                      │ Checking cold-start regressions
+                                                      │ Model: Unknown
+                                                      │ Reasoning: Unknown
                                                       │
                                                       │ Project
                                                       │ /tmp/project
-                                                      │ Model: Unknown
+                                                      │
+                                                      │ Latest activity
+                                                      │ Checking cold-start regressions
                                                       │
                                                       │ Prompt
                                                       │ No prompt available.
@@ -23,6 +25,4 @@ expression: "render_bottom_popup(&app.chat_widget,\n96).replace(&format!(\"{proj
                                                       │
                                                       │
                                                       │
-                                                      │
-                                                      │
-  ? help  esc back  ↑/↓ move  enter open  n new
+  ? help · esc back · ↑/↓ move · enter open · n new

@@ -55,6 +55,12 @@ fn unchanged_live_revisions_do_not_report_activity_but_hidden_text_does() {
             }),
             |_| Some(vec![HyperlinkLine::from(text)]),
         );
+        if revision == 1 {
+            render(&mut view, &cells, /*height*/ 1);
+            assert!(!view.dot_tail_is_visible(&cells));
+            render(&mut view, &cells, /*height*/ 8);
+            assert!(view.dot_tail_is_visible(&cells));
+        }
         render(&mut view, &cells, /*height*/ 3);
         assert_eq!(view.unseen_activity, unseen);
         view.scroll(&cells, /*rows*/ -3);
@@ -74,9 +80,9 @@ fn escape_closes_selection_and_search_before_returning_to_latest() {
     let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     view.handle_key(escape, &cells);
     assert!(view.selection.is_none());
-    assert!(view.is_search_active());
+    assert!(view.is_search_editing());
     view.handle_key(escape, &cells);
-    assert!(!view.is_search_active());
+    assert!(!view.is_search_editing());
     assert!(!view.is_following());
     assert!(matches!(
         view.handle_key(escape, &cells),

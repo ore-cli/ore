@@ -35,14 +35,14 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::openai_models::WebSearchToolType;
 use codex_protocol::openai_models::default_input_modalities;
 
+use crate::ProviderCapabilities;
+use crate::RemoteCompactionSupport;
 use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::provider::ModelProvider;
 use crate::provider::ModelProviderFuture;
 use crate::provider::ProviderAccountResult;
 use crate::provider::ProviderAccountState;
-use crate::provider::ProviderCapabilities;
-use crate::provider::RemoteCompactionSupport;
 
 const ANTHROPIC_APPROVAL_REVIEW_MODEL: &str = "claude-sonnet-5";
 const ANTHROPIC_MEMORY_EXTRACTION_MODEL: &str = "claude-haiku-4-5";
@@ -251,6 +251,9 @@ fn anthropic_model(
         default_reasoning_level,
         supported_reasoning_levels,
         multi_agent_reasoning_effort: None,
+        multi_agent_tools_in_code_mode: None,
+        code_mode_all_tools_schema: None,
+        compress_skill_paths: None,
         shell_type: ConfigShellToolType::UnifiedExec,
         visibility: ModelVisibility::List,
         supported_in_api: true,
@@ -262,8 +265,10 @@ fn anthropic_model(
         availability_nux: None,
         upgrade: None,
         model_messages: Some(ModelMessages {
-            instructions_template: Some(BASE_INSTRUCTIONS.to_string()),
-            instructions_variables: None,
+            persistent_turn_budget: None,
+            apps: None,
+            plugins: None,
+            instructions_template: Some(BASE_INSTRUCTIONS.into()),
             content_filter_guidance: None,
             approvals: None,
             collaboration_modes: None,
@@ -296,8 +301,8 @@ fn anthropic_model(
         effective_context_window_percent: 95,
         experimental_supported_tools: Vec::new(),
         input_modalities: default_input_modalities(),
-        used_fallback_model_metadata: false,
         supports_search_tool: false,
+        deferred_message_user_tools: false,
         use_responses_lite: false,
         node_repl_auto_review_required: false,
         node_repl_disabled: false,
@@ -432,9 +437,15 @@ impl AnthropicModelProvider {
         &self,
         config_model_catalog: Option<ModelsResponse>,
     ) -> SharedModelsManager {
+        let origin = if config_model_catalog.is_some() {
+            codex_models_manager::ModelOrigin::ExplicitConfig
+        } else {
+            codex_models_manager::ModelOrigin::Provider
+        };
         Arc::new(StaticModelsManager::new(
             /*auth_manager*/ None,
             config_model_catalog.unwrap_or_else(static_model_catalog),
+            origin,
         ))
     }
 }
@@ -446,8 +457,9 @@ impl ModelProvider for AnthropicModelProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            // Namespaced tools are flattened onto the wire, so they stay usable.
-            namespace_tools: true,
+            // A Responses `reasoning.summary` parameter; this wire's thinking is
+            // requested by ore's own client, which never reads this flag.
+            reasoning_summaries: false,
             // OpenAI-hosted tools with no Messages API counterpart.
             image_generation: false,
             web_search: false,
@@ -526,7 +538,7 @@ mod tests {
         assert_eq!(
             provider().capabilities(),
             ProviderCapabilities {
-                namespace_tools: true,
+                reasoning_summaries: false,
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,

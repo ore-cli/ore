@@ -8,6 +8,43 @@
 - Low-level metrics APIs via `codex_otel::metrics`.
 - Trace-context helpers via `codex_otel::trace_context` and crate-root re-exports.
 
+## Send telemetry to a managed gateway
+
+With a managed `[gateway]` enrollment and OAuth header delivery,
+select the gateway independently for each signal in the OTEL configuration.
+
+```toml
+[otel]
+exporter = "gateway"
+metrics_exporter = "gateway"
+trace_exporter = "gateway"
+```
+
+Ore sends binary OTLP/HTTP to `/v1/logs`, `/v1/metrics` and `/v1/traces`
+under the enrolled Gateway URL. It uses the saved Gateway OAuth session
+even when another provider handles inference. The default is `Authorization: Bearer`.
+If your Gateway uses a custom header, set the same header in managed
+`requirements.toml` for inference and telemetry.
+
+```toml
+[gateway.auth.delivery]
+kind = "header"
+name = "X-Gateway-Authorization"
+```
+
+Ore sends only the Gateway credential on telemetry requests. Bundle fetches
+continue to use `Authorization: Bearer`. The exporter requires header delivery.
+
+While managed OAuth discovery is pending, the signal stays
+off until the resolved configuration loads. Sign in to the gateway normally.
+Background exports never open a browser and require a usable login. A 401
+permits one refresh and replay of the original batch. Redirects are disabled.
+
+Use a conventional `otlp-http` exporter for a separate collector. It never
+receives the gateway login. A headers helper and gateway OAuth cannot supply
+credentials to the same exporter. Existing prompt and response logging
+preferences still apply.
+
 ## Tracing and logs
 
 Create an OTEL provider from `OtelSettings`. The provider also configures
@@ -15,31 +52,36 @@ metrics (when enabled), then attach its layers to your `tracing_subscriber`
 registry:
 
 ```rust
-use codex_otel::config::OtelExporter;
-use codex_otel::config::OtelHttpProtocol;
-use codex_otel::config::OtelSettings;
+use codex_http_client::{HttpClientFactory, OutboundProxyPolicy};
+use codex_otel::OtelExporter;
+use codex_otel::OtelHttpProtocol;
+use codex_otel::OtelSettings;
 use codex_otel::OtelProvider;
 use tracing_subscriber::prelude::*;
 
 let settings = OtelSettings {
+    headers_helper: None,
+    http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
     environment: "dev".to_string(),
     service_name: "codex-cli".to_string(),
     service_version: env!("CARGO_PKG_VERSION").to_string(),
-    codex_home: std::path::PathBuf::from("/tmp"),
     exporter: OtelExporter::OtlpHttp {
+        auth: None,
         endpoint: "https://otlp.example.com".to_string(),
         headers: std::collections::HashMap::new(),
         protocol: OtelHttpProtocol::Binary,
         tls: None,
     },
     trace_exporter: OtelExporter::OtlpHttp {
+        auth: None,
         endpoint: "https://otlp.example.com".to_string(),
         headers: std::collections::HashMap::new(),
         protocol: OtelHttpProtocol::Binary,
         tls: None,
     },
     metrics_exporter: OtelExporter::None,
-    span_attributes: std::collections::BTreeMap::new(),
+    runtime_metrics: false,
+    span_attributes: std::collections::HashMap::new(),
     tracestate: std::collections::BTreeMap::new(),
 };
 
@@ -180,6 +222,12 @@ Modes:
 - OTLP: exports metrics via the OpenTelemetry OTLP exporter (HTTP or gRPC).
 - In-memory: records via `opentelemetry_sdk::metrics::InMemoryMetricExporter` for tests/assertions; call `shutdown()` to flush.
 
+Configured OTLP metrics exporters (HTTP or gRPC) default to delta temporality. Set
+`OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE=cumulative` for backends that require
+cumulative metrics. The values `delta`, `cumulative`, and `lowmemory` are case-insensitive;
+unset, empty, or unrecognized values retain the delta default. This setting does not change
+on-demand runtime snapshots.
+
 `codex-otel` still accepts `OtelExporter::Statsig`, so existing configs and the generated JSON
 schema keep working, but it resolves to no exporter: this build carries no built-in vendor
 endpoint or key. Point an OTLP exporter at your own collector instead.
@@ -194,6 +242,7 @@ let metrics = MetricsClient::new(MetricsConfig::otlp(
     "codex-cli",
     env!("CARGO_PKG_VERSION"),
     OtelExporter::OtlpHttp {
+        auth: None,
         endpoint: "https://otlp.example.com/v1/metrics".to_string(),
         headers: std::collections::HashMap::from([(
             "x-api-key".to_string(),
@@ -228,13 +277,13 @@ metrics.shutdown()?; // flushes in-memory exporter
 failed sends. It carries existing session tags plus `mode` (`incremental`/`full`),
 `phase` (`warmup`/`generation`), and `reason`:
 
-| Reason | Meaning |
-| --- | --- |
-| `incremental` | Send the previous response ID and new input. |
-| `no_previous_request` | First request from a fresh client. |
-| `restored_history` | First request after loading resumed or forked history. |
-| `connection_closed` | Full input after observing the previous socket closed. |
-| `other` | Full input for another reason, such as changed input/settings or unavailable response state. |
+| Reason                | Meaning                                                                                      |
+| --------------------- | -------------------------------------------------------------------------------------------- |
+| `incremental`         | Send the previous response ID and new input.                                                 |
+| `no_previous_request` | First request from a fresh client.                                                           |
+| `restored_history`    | First request after loading resumed or forked history.                                       |
+| `connection_closed`   | Full input after observing the previous socket closed.                                       |
+| `other`               | Full input for another reason, such as changed input/settings or unavailable response state. |
 
 Per-socket backend metrics label a resend after reconnect as `initial`; this client
 metric retains the first reset reason through reconnect failures and turn boundaries.

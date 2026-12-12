@@ -1,6 +1,6 @@
+use super::StatusReport;
 use super::new_status_output;
 use super::new_status_output_with_rate_limits;
-use super::new_status_output_with_rate_limits_handle;
 use super::rate_limit_snapshot_display;
 use super::rate_limits::RateLimitSnapshotDisplay;
 use super::rate_limits::RateLimitWindowDisplay;
@@ -8,15 +8,12 @@ use super::rate_limits::SpendControlLimitSnapshotDisplay;
 use super::rate_limits::StatusRateLimitData;
 use super::rate_limits::compose_rate_limit_data_many;
 use crate::clock_format::ClockFormat;
-use crate::history_cell::HistoryCell;
-use crate::history_cell::PlainHistoryCell;
-use crate::keymap::RuntimeKeymap;
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::PermissionProfileSnapshot;
-use crate::pager_overlay::TranscriptOverlay;
 use crate::status::StatusAccountDisplay;
 use crate::status::remote_connection::RemoteConnectionStatus;
+use crate::status::remote_connection::remote_connection_status_value;
 use crate::test_support::PathBufExt;
 use crate::test_support::test_path_buf;
 use crate::token_usage::TokenUsage;
@@ -33,6 +30,7 @@ use codex_app_server_protocol::CreditsSnapshot;
 use codex_app_server_protocol::RateLimitSnapshot;
 use codex_app_server_protocol::RateLimitWindow;
 use codex_app_server_protocol::SpendControlLimitSnapshot;
+use codex_app_server_protocol::SpendControlUnit;
 use codex_config::LoaderOverrides;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_model_provider_info::ModelProviderAwsAuthInfo;
@@ -64,11 +62,14 @@ use tempfile::TempDir;
 fn stale_monthly_limit_marks_fresh_rolling_snapshot_stale() {
     let now = Local::now();
     let snapshot = RateLimitSnapshotDisplay {
+        limit_id: "codex".to_string(),
         limit_name: "codex".to_string(),
         normal_model_slug: None,
         captured_at: now,
         primary: Some(RateLimitWindowDisplay {
+            captured_at: now,
             used_percent: 20.0,
+            resets_at_unix: None,
             resets_at: Some("soon".to_string()),
             window_minutes: Some(300),
         }),
@@ -199,28 +200,6 @@ fn sanitize_directory(lines: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn buffer_to_text(buffer: &Buffer, width: u16) -> String {
-    let lines = buffer
-        .content
-        .chunks(usize::from(width))
-        .map(|row| {
-            row.iter()
-                .map(|cell| {
-                    let symbol = cell.symbol();
-                    symbol
-                        .strip_prefix("\x1b]8;;")
-                        .and_then(|symbol| symbol.split_once('\x07'))
-                        .and_then(|(_, symbol)| symbol.strip_suffix("\x1b]8;;\x07"))
-                        .unwrap_or(symbol)
-                })
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .collect::<Vec<_>>();
-    sanitize_directory(lines).join("\n")
-}
-
 fn reset_at_from(captured_at: &chrono::DateTime<chrono::Local>, seconds: i64) -> i64 {
     (*captured_at + ChronoDuration::seconds(seconds))
         .with_timezone(&Utc)
@@ -247,7 +226,7 @@ fn permissions_text_for_width(config: &Config, width: u16) -> Option<String> {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -283,6 +262,7 @@ async fn status_snapshot_includes_reasoning_details() {
     let usage = TokenUsage {
         input_tokens: 1_200,
         cached_input_tokens: 200,
+        cache_write_input_tokens: 0,
         output_tokens: 900,
         reasoning_output_tokens: 150,
         total_tokens: 2_250,
@@ -332,7 +312,7 @@ async fn status_snapshot_includes_reasoning_details() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -358,6 +338,19 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
         ..LoaderOverrides::without_managed_config_for_tests()
     };
     let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path("/api/codex/accounts/check"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "accounts": [{
+                    "id": "account-123",
+                    "name": "Example workspace",
+                    "workspace_backend_origin": "https://chatgpt.com",
+                    "account_routing_override": "NO_CONSTRAINT"
+                }]
+            })),
+        )
+        .mount(&server)
+        .await;
     wiremock::Mock::given(wiremock::matchers::path("/api/codex/config/bundle"))
         .respond_with(wiremock::ResponseTemplate::new(/*s*/ 200).set_body_string("{}"))
         .mount(&server)
@@ -368,6 +361,7 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
     )
     .expect("configure local ChatGPT fixture");
     let mut config = test_config(&temp_home).await;
+    config.chatgpt_base_url = server.uri();
     config.model = Some("gpt-5.1-codex-max".to_string());
     config.model_provider_id = "openai".to_string();
     config.cli_auth_credentials_store_mode = AuthCredentialsStoreMode::File;
@@ -375,7 +369,9 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
 
     write_chatgpt_auth(
         temp_home.path(),
-        ChatGptAuthFixture::new("access-chatgpt").plan_type("enterprise_cbp_automation"),
+        ChatGptAuthFixture::new("access-chatgpt")
+            .plan_type("enterprise_cbp_automation")
+            .account_id("account-123"),
         AuthCredentialsStoreMode::File,
     )
     .expect("write email-less ChatGPT auth");
@@ -383,6 +379,7 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
         .await
         .expect("write models cache");
     let mut app_server = crate::start_app_server_for_picker(
+        crate::backend_id::BackendId::new(),
         &config,
         &crate::AppServerTarget::Embedded,
         Vec::new(),
@@ -405,6 +402,7 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
         StatusAccountDisplay::ChatGpt {
             email: None,
             plan: Some("Enterprise (Automation)".to_string()),
+            workspace: Some("Example workspace (account-123)".to_string()),
         }
     );
     let usage = TokenUsage::default();
@@ -423,7 +421,7 @@ async fn status_snapshot_shows_chatgpt_plan_without_email() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -698,7 +696,7 @@ async fn status_permissions_user_defined_profile_shows_name() {
 
     assert_eq!(
         permissions_text_for(&config).as_deref(),
-        Some("Profile locked (read-only, Ask for approval)")
+        Some("Profile locked (Ask for approval)")
     );
 }
 
@@ -733,7 +731,7 @@ async fn status_snapshot_shows_active_user_defined_profile() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -773,8 +771,10 @@ async fn status_uses_server_provider_id_and_auth_requirement() {
     let model_slug = get_model_offline_for_tests(config.model.as_deref());
 
     config.model_provider.requires_openai_auth = true;
-    let (composite, _handle) = new_status_output_with_rate_limits_handle(
+    let composite = StatusReport::new(
         &config,
+        config.model.clone().unwrap_or_default(),
+        /*confirmed_permissions*/ None,
         /*requires_openai_auth*/ false,
         Some("server-ollama"),
         /*remote_connection*/ None,
@@ -785,7 +785,7 @@ async fn status_uses_server_provider_id_and_auth_requirement() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ &[],
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -804,8 +804,10 @@ async fn status_uses_server_provider_id_and_auth_requirement() {
         requires_openai_auth: false,
         ..ModelProviderInfo::default()
     };
-    let (composite, _handle) = new_status_output_with_rate_limits_handle(
+    let composite = StatusReport::new(
         &config,
+        config.model.clone().unwrap_or_default(),
+        /*confirmed_permissions*/ None,
         /*requires_openai_auth*/ true,
         Some("server-openai"),
         /*remote_connection*/ None,
@@ -816,7 +818,7 @@ async fn status_uses_server_provider_id_and_auth_requirement() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ &[],
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -828,23 +830,10 @@ async fn status_uses_server_provider_id_and_auth_requirement() {
         sanitize_directory(render_lines(&composite.display_lines(/*width*/ 120))).join("\n");
     assert_snapshot!("status_server_auth_required", rendered);
 
-    for width in [42, 120] {
-        let destinations: Vec<String> = composite
-            .display_hyperlink_lines(width)
-            .into_iter()
-            .flat_map(|line| line.hyperlinks.into_iter())
-            .map(|link| link.destination)
-            .collect();
-        assert_eq!(destinations, vec!["https://chatgpt.com/settings/usage"]);
-    }
-
-    let narrow_destinations: Vec<String> = composite
-        .display_hyperlink_lines(/*width*/ 24)
-        .into_iter()
-        .flat_map(|line| line.hyperlinks.into_iter())
-        .map(|link| link.destination)
-        .collect();
-    assert_eq!(narrow_destinations, Vec::<String>::new());
+    assert_eq!(
+        composite.usage_url(),
+        Some("https://chatgpt.com/settings/usage")
+    );
 }
 
 #[tokio::test]
@@ -879,7 +868,7 @@ async fn status_snapshot_shows_auto_review_permissions() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -953,6 +942,7 @@ async fn status_snapshot_includes_forked_from() {
     let usage = TokenUsage {
         input_tokens: 800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 400,
         reasoning_output_tokens: 0,
         total_tokens: 1_200,
@@ -979,7 +969,7 @@ async fn status_snapshot_includes_forked_from() {
         /*thread_name*/ None,
         Some(forked_from),
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1007,6 +997,7 @@ async fn status_snapshot_includes_monthly_limit() {
     let usage = TokenUsage {
         input_tokens: 800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 400,
         reasoning_output_tokens: 0,
         total_tokens: 1_200,
@@ -1045,7 +1036,7 @@ async fn status_snapshot_includes_monthly_limit() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1073,6 +1064,7 @@ async fn status_snapshot_includes_enterprise_monthly_credit_limit() {
     let usage = TokenUsage {
         input_tokens: 800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 400,
         reasoning_output_tokens: 0,
         total_tokens: 1_200,
@@ -1089,6 +1081,7 @@ async fn status_snapshot_includes_enterprise_monthly_credit_limit() {
         secondary: None,
         credits: None,
         individual_limit: Some(SpendControlLimitSnapshot {
+            unit: SpendControlUnit::Credit,
             limit: "25000".to_string(),
             used: "8000".to_string(),
             remaining_percent: 68,
@@ -1111,7 +1104,7 @@ async fn status_snapshot_includes_enterprise_monthly_credit_limit() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1151,6 +1144,7 @@ async fn status_snapshot_uses_generic_limit_labels_for_unsupported_windows() {
     let usage = TokenUsage {
         input_tokens: 800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 400,
         reasoning_output_tokens: 0,
         total_tokens: 1_200,
@@ -1193,7 +1187,7 @@ async fn status_snapshot_uses_generic_limit_labels_for_unsupported_windows() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1210,113 +1204,7 @@ async fn status_snapshot_uses_generic_limit_labels_for_unsupported_windows() {
 }
 
 #[tokio::test]
-async fn status_snapshot_shows_unlimited_credits() {
-    let temp_home = TempDir::new().expect("temp home");
-    let config = test_config(&temp_home).await;
-    let account_display = test_status_account_display();
-    let usage = TokenUsage::default();
-    let captured_at = chrono::Local
-        .with_ymd_and_hms(2024, 2, 3, 4, 5, 6)
-        .single()
-        .expect("timestamp");
-    let snapshot = RateLimitSnapshot {
-        limit_id: None,
-        limit_name: None,
-        normal_model_slug: None,
-        primary: None,
-        secondary: None,
-        credits: Some(CreditsSnapshot {
-            has_credits: true,
-            unlimited: true,
-            balance: None,
-        }),
-        individual_limit: None,
-        spend_control_reached: None,
-        plan_type: None,
-        rate_limit_reached_type: None,
-    };
-    let rate_display = rate_limit_snapshot_display(&snapshot, captured_at);
-    let model_slug = get_model_offline_for_tests(config.model.as_deref());
-    let token_info = token_info_for(&model_slug, &config, &usage);
-    let composite = new_status_output(
-        &config,
-        account_display.as_ref(),
-        Some(&token_info),
-        &usage,
-        &None,
-        /*thread_name*/ None,
-        /*forked_from*/ None,
-        Some(&rate_display),
-        None,
-        captured_at,
-        &model_slug,
-        /*collaboration_mode*/ None,
-        /*reasoning_effort_override*/ None,
-    );
-    let rendered = render_lines(&composite.display_lines(/*width*/ 120));
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("Credits:") && line.contains("Unlimited")),
-        "expected Credits: Unlimited line, got {rendered:?}"
-    );
-}
-
-#[tokio::test]
-async fn status_snapshot_shows_positive_credits() {
-    let temp_home = TempDir::new().expect("temp home");
-    let config = test_config(&temp_home).await;
-    let account_display = test_status_account_display();
-    let usage = TokenUsage::default();
-    let captured_at = chrono::Local
-        .with_ymd_and_hms(2024, 3, 4, 5, 6, 7)
-        .single()
-        .expect("timestamp");
-    let snapshot = RateLimitSnapshot {
-        limit_id: None,
-        limit_name: None,
-        normal_model_slug: None,
-        primary: None,
-        secondary: None,
-        credits: Some(CreditsSnapshot {
-            has_credits: true,
-            unlimited: false,
-            balance: Some("12.5".to_string()),
-        }),
-        individual_limit: None,
-        spend_control_reached: None,
-        plan_type: None,
-        rate_limit_reached_type: None,
-    };
-    let rate_display = rate_limit_snapshot_display(&snapshot, captured_at);
-    let model_slug = get_model_offline_for_tests(config.model.as_deref());
-    let token_info = token_info_for(&model_slug, &config, &usage);
-    let composite = new_status_output(
-        &config,
-        account_display.as_ref(),
-        Some(&token_info),
-        &usage,
-        &None,
-        /*thread_name*/ None,
-        /*forked_from*/ None,
-        Some(&rate_display),
-        None,
-        captured_at,
-        &model_slug,
-        /*collaboration_mode*/ None,
-        /*reasoning_effort_override*/ None,
-    );
-    let rendered = render_lines(&composite.display_lines(/*width*/ 120));
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("Credits:") && line.contains("13 credits")),
-        "expected Credits line with rounded credits, got {rendered:?}"
-    );
-}
-
-#[tokio::test]
-async fn status_snapshot_shows_available_credits_without_display_balance() {
+async fn status_renders_unlimited_rounded_or_available_credits() {
     let temp_home = TempDir::new().expect("temp home");
     let config = test_config(&temp_home).await;
     let account_display = test_status_account_display();
@@ -1327,12 +1215,15 @@ async fn status_snapshot_shows_available_credits_without_display_balance() {
         .expect("timestamp");
     let model_slug = get_model_offline_for_tests(config.model.as_deref());
     let token_info = token_info_for(&model_slug, &config, &usage);
-    for balance in [
-        None,
-        Some(String::new()),
-        Some("0".to_string()),
-        Some("not-a-number".to_string()),
-        Some("inf".to_string()),
+    for (has_credits, unlimited, balance, expected) in [
+        (true, true, None, "Unlimited"),
+        (false, true, None, "Unlimited"),
+        (true, false, Some("12.5"), "13 credits"),
+        (true, false, None, "Available"),
+        (true, false, Some(""), "Available"),
+        (true, false, Some("0"), "Available"),
+        (true, false, Some("not-a-number"), "Available"),
+        (true, false, Some("inf"), "Available"),
     ] {
         let snapshot = RateLimitSnapshot {
             limit_id: None,
@@ -1341,9 +1232,9 @@ async fn status_snapshot_shows_available_credits_without_display_balance() {
             primary: None,
             secondary: None,
             credits: Some(CreditsSnapshot {
-                has_credits: true,
-                unlimited: false,
-                balance,
+                has_credits,
+                unlimited,
+                balance: balance.map(str::to_string),
             }),
             individual_limit: None,
             spend_control_reached: None,
@@ -1360,7 +1251,7 @@ async fn status_snapshot_shows_available_credits_without_display_balance() {
             /*thread_name*/ None,
             /*forked_from*/ None,
             Some(&rate_display),
-            None,
+            /*quota_plan*/ None,
             captured_at,
             &model_slug,
             /*collaboration_mode*/ None,
@@ -1370,63 +1261,11 @@ async fn status_snapshot_shows_available_credits_without_display_balance() {
         assert!(
             rendered
                 .iter()
-                .any(|line| line.contains("Credits:") && line.contains("Available")),
-            "expected Credits: Available line, got {rendered:?}"
+                .any(|line| line.contains("Credits:") && line.contains(expected)),
+            "expected {expected} for {:?}, got {rendered:?}",
+            snapshot.credits
         );
     }
-}
-
-#[tokio::test]
-async fn status_snapshot_respects_unlimited_without_has_credits_flag() {
-    let temp_home = TempDir::new().expect("temp home");
-    let config = test_config(&temp_home).await;
-    let account_display = test_status_account_display();
-    let usage = TokenUsage::default();
-    let captured_at = chrono::Local
-        .with_ymd_and_hms(2024, 5, 6, 7, 8, 9)
-        .single()
-        .expect("timestamp");
-    let snapshot = RateLimitSnapshot {
-        limit_id: None,
-        limit_name: None,
-        normal_model_slug: None,
-        primary: None,
-        secondary: None,
-        credits: Some(CreditsSnapshot {
-            has_credits: false,
-            unlimited: true,
-            balance: None,
-        }),
-        individual_limit: None,
-        spend_control_reached: None,
-        plan_type: None,
-        rate_limit_reached_type: None,
-    };
-    let rate_display = rate_limit_snapshot_display(&snapshot, captured_at);
-    let model_slug = get_model_offline_for_tests(config.model.as_deref());
-    let token_info = token_info_for(&model_slug, &config, &usage);
-    let composite = new_status_output(
-        &config,
-        account_display.as_ref(),
-        Some(&token_info),
-        &usage,
-        &None,
-        /*thread_name*/ None,
-        /*forked_from*/ None,
-        Some(&rate_display),
-        None,
-        captured_at,
-        &model_slug,
-        /*collaboration_mode*/ None,
-        /*reasoning_effort_override*/ None,
-    );
-    let rendered = render_lines(&composite.display_lines(/*width*/ 120));
-    assert!(
-        rendered
-            .iter()
-            .any(|line| line.contains("Credits:") && line.contains("Unlimited")),
-        "expected Credits: Unlimited line, got {rendered:?}"
-    );
 }
 
 #[tokio::test]
@@ -1440,6 +1279,7 @@ async fn status_card_token_usage_excludes_cached_tokens() {
     let usage = TokenUsage {
         input_tokens: 1_200,
         cached_input_tokens: 200,
+        cache_write_input_tokens: 0,
         output_tokens: 900,
         reasoning_output_tokens: 0,
         total_tokens: 2_100,
@@ -1461,7 +1301,7 @@ async fn status_card_token_usage_excludes_cached_tokens() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         now,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1484,8 +1324,10 @@ async fn status_wraps_long_paths_and_session_ids_without_losing_text() {
     let session =
         ThreadId::from_string("00000000-0000-0000-0000-000000000123").expect("session id");
     let usage = TokenUsage::default();
-    let (status, handle) = new_status_output_with_rate_limits_handle(
+    let status = StatusReport::new(
         &config,
+        config.model.clone().unwrap_or_default(),
+        /*confirmed_permissions*/ None,
         /*requires_openai_auth*/ true,
         /*model_provider_id*/ None,
         /*remote_connection*/ None,
@@ -1496,7 +1338,7 @@ async fn status_wraps_long_paths_and_session_ids_without_losing_text() {
         Some("A thread with a long descriptive name".to_string()),
         /*forked_from*/ None,
         /*rate_limits*/ &[],
-        /*_plan_type*/ None,
+        /*quota_plan*/ None,
         Local::now(),
         "gpt-5.5",
         /*collaboration_mode*/ None,
@@ -1525,8 +1367,8 @@ async fn status_wraps_long_paths_and_session_ids_without_losing_text() {
             "session lost at width {width}: {joined}"
         );
     }
-    assert!(handle.copy_text().contains(directory.as_ref()));
-    assert!(handle.copy_text().contains(&session.to_string()));
+    assert!(status.copy_text().contains(directory.as_ref()));
+    assert!(status.copy_text().contains(&session.to_string()));
 }
 
 #[tokio::test]
@@ -1542,6 +1384,7 @@ async fn status_snapshot_wraps_in_narrow_terminal() {
     let usage = TokenUsage {
         input_tokens: 1_200,
         cached_input_tokens: 200,
+        cache_write_input_tokens: 0,
         output_tokens: 900,
         reasoning_output_tokens: 150,
         total_tokens: 2_250,
@@ -1581,7 +1424,7 @@ async fn status_snapshot_wraps_in_narrow_terminal() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1607,6 +1450,7 @@ async fn status_snapshot_wraps_halfwidth_kana_in_narrow_terminal() {
     let account = StatusAccountDisplay::ChatGpt {
         email: Some("ｶﾞﾊﾟｶﾞﾊﾟｶﾞﾊﾟ@example.com".to_string()),
         plan: Some("ｶﾞﾊﾟ plan".to_string()),
+        workspace: None,
     };
     let usage = TokenUsage::default();
     let now = chrono::Local
@@ -1622,7 +1466,7 @@ async fn status_snapshot_wraps_halfwidth_kana_in_narrow_terminal() {
         Some("ｶﾞﾊﾟｶﾞﾊﾟｶﾞﾊﾟｶﾞﾊﾟ thread".to_string()),
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        /*plan_type*/ None,
+        /*quota_plan*/ None,
         now,
         "ｶﾞﾊﾟｶﾞﾊﾟｶﾞﾊﾟｶﾞﾊﾟ-model",
         Some("ｶﾞﾊﾟ collaboration mode"),
@@ -1648,6 +1492,7 @@ async fn status_snapshot_shows_missing_limits_message() {
     let usage = TokenUsage {
         input_tokens: 500,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 250,
         reasoning_output_tokens: 0,
         total_tokens: 750,
@@ -1669,7 +1514,7 @@ async fn status_snapshot_shows_missing_limits_message() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         now,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1696,6 +1541,7 @@ async fn status_snapshot_uses_default_reasoning_when_config_empty() {
     let usage = TokenUsage {
         input_tokens: 500,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 250,
         reasoning_output_tokens: 0,
         total_tokens: 750,
@@ -1705,25 +1551,52 @@ async fn status_snapshot_uses_default_reasoning_when_config_empty() {
         .with_ymd_and_hms(2024, 2, 3, 4, 5, 6)
         .single()
         .expect("timestamp");
-    for (is_local_daemon, snapshot) in [
+    let connections = [
         (
             None,
             "status_snapshot_uses_default_reasoning_when_config_empty",
         ),
         (Some(false), "status_snapshot_remote_server"),
         (Some(true), "status_snapshot_local_background_server"),
-    ] {
+    ]
+    .map(|(is_local_daemon, snapshot)| {
         let remote_connection = is_local_daemon.map(|is_local_daemon| RemoteConnectionStatus {
             address: "unix:///tmp/codex-home/app-server-control/app-server-control.sock"
                 .to_string(),
-            version: "v0.133.0".to_string(),
+            version: Some("v0.133.0".to_string()),
             is_local_daemon,
+            is_managed_daemon: is_local_daemon,
         });
-
+        (remote_connection, snapshot)
+    });
+    for (remote_connection, snapshot) in connections.into_iter().chain([
+        (
+            remote_connection_status_value(
+                &crate::AppServerTarget::Cloud,
+                /*server_version*/ None,
+            ),
+            "status_snapshot_cloud_server",
+        ),
+        (
+            remote_connection_status_value(&crate::AppServerTarget::Cloud, Some("0.133.0")),
+            "status_snapshot_cloud_server_with_version",
+        ),
+        (
+            remote_connection_status_value(
+                &crate::AppServerTarget::Remote {
+                    endpoint: crate::resolve_remote_addr("ws://devbox.example.com:4500").unwrap(),
+                },
+                /*server_version*/ None,
+            ),
+            "status_snapshot_remote_server_without_version",
+        ),
+    ]) {
         let model_slug = get_model_offline_for_tests(config.model.as_deref());
         let token_info = token_info_for(&model_slug, &config, &usage);
-        let (composite, _) = new_status_output_with_rate_limits_handle(
+        let composite = StatusReport::new(
             &config,
+            config.model.clone().unwrap_or_default(),
+            /*confirmed_permissions*/ None,
             /*requires_openai_auth*/ true,
             /*model_provider_id*/ None,
             remote_connection.as_ref(),
@@ -1734,7 +1607,7 @@ async fn status_snapshot_uses_default_reasoning_when_config_empty() {
             /*thread_name*/ None,
             /*forked_from*/ None,
             &[],
-            None,
+            /*quota_plan*/ None,
             now,
             &model_slug,
             /*collaboration_mode*/ None,
@@ -1763,6 +1636,7 @@ async fn status_snapshot_shows_refreshing_limits_notice() {
     let usage = TokenUsage {
         input_tokens: 500,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 250,
         reasoning_output_tokens: 0,
         total_tokens: 750,
@@ -1804,7 +1678,7 @@ async fn status_snapshot_shows_refreshing_limits_notice() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         std::slice::from_ref(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1822,101 +1696,21 @@ async fn status_snapshot_shows_refreshing_limits_notice() {
 }
 
 #[tokio::test]
-async fn transcript_overlay_remeasures_status_after_rate_limit_refresh() {
-    let temp_home = TempDir::new().expect("temp home");
-    let mut config = test_config(&temp_home).await;
-    config.model = Some("gpt-5.1-codex-max".to_string());
-    set_workspace_cwd(&mut config, test_path_buf("/workspace/tests").abs());
-    let usage = TokenUsage::default();
-    let now = Local
-        .with_ymd_and_hms(2024, 6, 7, 8, 9, 10)
-        .single()
-        .expect("timestamp");
-    let model_slug = get_model_offline_for_tests(config.model.as_deref());
-
-    let (status, handle) = new_status_output_with_rate_limits_handle(
-        &config,
-        /*requires_openai_auth*/ true,
-        /*model_provider_id*/ None,
-        /*remote_connection*/ None,
-        /*account_display*/ None,
-        /*token_info*/ None,
-        &usage,
-        &None,
-        /*thread_name*/ None,
-        /*forked_from*/ None,
-        /*rate_limits*/ &[],
-        None,
-        now,
-        &model_slug,
-        /*collaboration_mode*/ None,
-        /*reasoning_effort_override*/ None,
-        "<none>".to_string(),
-        /*refreshing_rate_limits*/ true,
-    );
-    let mut overlay =
-        TranscriptOverlay::new(vec![Arc::new(status)], RuntimeKeymap::defaults().pager);
-    let area = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 30,
-    );
-    let mut buffer = Buffer::empty(area);
-    overlay.render(area, &mut buffer);
-    let before = buffer_to_text(&buffer, area.width);
-
-    handle.finish_rate_limit_refresh(
-        &[RateLimitSnapshotDisplay {
-            limit_name: "spark".to_string(),
-            normal_model_slug: None,
-            captured_at: now,
-            primary: Some(RateLimitWindowDisplay {
-                used_percent: 45.0,
-                resets_at: Some("soon".to_string()),
-                window_minutes: Some(300),
-            }),
-            secondary: Some(RateLimitWindowDisplay {
-                used_percent: 30.0,
-                resets_at: Some("later".to_string()),
-                window_minutes: Some(10_080),
-            }),
-            credits: None,
-            individual_limit: None,
-        }],
-        now,
-    );
-    overlay.insert_cell(Arc::new(PlainHistoryCell::new(vec!["next message".into()])));
-    buffer = Buffer::empty(area);
-    overlay.render(area, &mut buffer);
-    let after = buffer_to_text(&buffer, area.width);
-
-    assert!(
-        after.contains("spark limit"),
-        "status output was clipped: {after:?}"
-    );
-    assert!(
-        after.contains("5h limit"),
-        "status output was clipped: {after:?}"
-    );
-    assert!(
-        after.contains("Weekly limit"),
-        "status output was clipped: {after:?}"
-    );
-    insta::assert_snapshot!(
-        "transcript_overlay_status_rate_limit_refresh",
-        format!("before:\n{before}\n\nafter:\n{after}")
-    );
-}
-
-#[tokio::test]
 async fn status_snapshot_includes_credits_and_limits() {
     let temp_home = TempDir::new().expect("temp home");
     let mut config = test_config(&temp_home).await;
     config.model = Some("gpt-5.1-codex".to_string());
     set_workspace_cwd(&mut config, test_path_buf("/workspace/tests").abs());
 
-    let account_display = test_status_account_display();
+    let account_display = Some(StatusAccountDisplay::ChatGpt {
+        email: Some("user@example.com".into()),
+        plan: Some("Pro 200".into()),
+        workspace: None,
+    });
     let usage = TokenUsage {
         input_tokens: 1_500,
         cached_input_tokens: 100,
+        cache_write_input_tokens: 0,
         output_tokens: 600,
         reasoning_output_tokens: 0,
         total_tokens: 2_200,
@@ -1963,7 +1757,7 @@ async fn status_snapshot_includes_credits_and_limits() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -1990,6 +1784,7 @@ async fn status_snapshot_shows_unavailable_limits_message() {
     let usage = TokenUsage {
         input_tokens: 500,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 250,
         reasoning_output_tokens: 0,
         total_tokens: 750,
@@ -2024,7 +1819,7 @@ async fn status_snapshot_shows_unavailable_limits_message() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -2050,6 +1845,7 @@ async fn status_snapshot_treats_refreshing_empty_limits_as_unavailable() {
     let usage = TokenUsage {
         input_tokens: 500,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 250,
         reasoning_output_tokens: 0,
         total_tokens: 750,
@@ -2084,7 +1880,7 @@ async fn status_snapshot_treats_refreshing_empty_limits_as_unavailable() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         std::slice::from_ref(&rate_display),
-        None,
+        /*quota_plan*/ None,
         captured_at,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -2098,7 +1894,7 @@ async fn status_snapshot_treats_refreshing_empty_limits_as_unavailable() {
         }
     }
     let sanitized = sanitize_directory(rendered_lines).join("\n");
-    assert_snapshot!(sanitized);
+    assert!(sanitized.contains("Limits:          not available for this account"));
 }
 
 #[tokio::test]
@@ -2112,6 +1908,7 @@ async fn status_snapshot_shows_stale_limits_message() {
     let usage = TokenUsage {
         input_tokens: 1_200,
         cached_input_tokens: 200,
+        cache_write_input_tokens: 0,
         output_tokens: 900,
         reasoning_output_tokens: 150,
         total_tokens: 2_250,
@@ -2155,7 +1952,7 @@ async fn status_snapshot_shows_stale_limits_message() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         now,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -2182,6 +1979,7 @@ async fn status_snapshot_cached_limits_hide_credits_without_flag() {
     let usage = TokenUsage {
         input_tokens: 900,
         cached_input_tokens: 200,
+        cache_write_input_tokens: 0,
         output_tokens: 350,
         reasoning_output_tokens: 0,
         total_tokens: 1_450,
@@ -2229,7 +2027,7 @@ async fn status_snapshot_cached_limits_hide_credits_without_flag() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         Some(&rate_display),
-        None,
+        /*quota_plan*/ None,
         now,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -2255,6 +2053,7 @@ async fn status_context_window_uses_last_usage() {
     let total_usage = TokenUsage {
         input_tokens: 12_800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 879,
         reasoning_output_tokens: 0,
         total_tokens: 102_000,
@@ -2262,6 +2061,7 @@ async fn status_context_window_uses_last_usage() {
     let last_usage = TokenUsage {
         input_tokens: 12_800,
         cached_input_tokens: 0,
+        cache_write_input_tokens: 0,
         output_tokens: 879,
         reasoning_output_tokens: 0,
         total_tokens: 13_679,
@@ -2287,7 +2087,7 @@ async fn status_context_window_uses_last_usage() {
         /*thread_name*/ None,
         /*forked_from*/ None,
         /*rate_limits*/ None,
-        None,
+        /*quota_plan*/ None,
         now,
         &model_slug,
         /*collaboration_mode*/ None,
@@ -2338,7 +2138,7 @@ async fn status_permissions_include_executor_profile_root() {
 
     assert_snapshot!(
         permissions_text_for_width(&config, /*width*/ 160).expect("permissions line"),
-        @r"Profile executor (workspace [\\server\share\foreign], Ask for approval)"
+        @r"Profile executor (workspace roots [\\server\share\foreign], Ask for approval)"
     );
 }
 

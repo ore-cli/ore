@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use codex_protocol::models::ExecutedToolCall;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ReasoningItemContent;
@@ -21,6 +23,23 @@ fn tool(text: &str) -> ResponseItem {
 }
 
 #[test]
+fn compaction_summary_is_excluded_without_dropping_user_messages() {
+    let before = message("Earlier user message");
+    let summary: ResponseItem = serde_json::from_value(json!({
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "Summary text"}],
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": [COMPACTION_SUMMARY_KIND]
+        }
+    }))
+    .unwrap();
+    let after = message("Summary text");
+    let mut history = TranscriptHistory::default();
+    history.reset([before.clone().into(), summary.into(), after.clone().into()].iter());
+    assert_eq!(history.items().collect::<Vec<_>>(), vec![&before, &after]);
+}
+
+#[test]
 fn rollback_keeps_the_earlier_prefix_or_clears_an_evicted_boundary() {
     let items = [message("keep"), message("roll back"), tool("later")];
     let mut history = TranscriptHistory::default();
@@ -31,6 +50,39 @@ fn rollback_keeps_the_earlier_prefix_or_clears_an_evicted_boundary() {
     assert!(history.generation() > generation);
     history.truncate_before(&items[1].clone().into());
     assert_eq!(history.items().count(), 0);
+}
+
+#[test]
+fn inherited_manual_approvals_stay_out_of_review_after_checkpoint_replay() {
+    for content_type in ["input_text", "output_text"] {
+        let approval: ResponseItem = serde_json::from_value(json!({
+            "type": "message", "role": "developer", "content": [{
+                "type": content_type, "text": format!("{}\nApproved action: original action", crate::MANUAL_APPROVAL_DEVELOPER_PREFIX)
+            }]
+        })).unwrap();
+        let mut inherited = ResponseItemEnvelope::new(approval.clone());
+        inherited
+            .metadata
+            .get_or_insert_default()
+            .inherited_user_message = true;
+        let mut history = TranscriptHistory::default();
+        history.reset([inherited.clone(), approval.clone().into()].iter());
+        assert_eq!(
+            history.items().cloned().collect::<Vec<_>>(),
+            vec![approval.clone()]
+        );
+        let checkpoint = history.checkpoint();
+        assert_eq!(
+            checkpoint.0[0], inherited,
+            "model history keeps the original approval and provenance"
+        );
+        let mut restored = TranscriptHistory::default();
+        restored.reset(checkpoint.0.iter());
+        assert_eq!(
+            restored.items().cloned().collect::<Vec<_>>(),
+            vec![approval]
+        );
+    }
 }
 
 #[test]
@@ -94,6 +146,84 @@ fn byte_limits_are_independent_and_oversized_items_do_not_clear_history() {
         .into(),
     );
     assert_eq!(history.items().collect::<Vec<_>>(), vec![&keep, &large]);
+}
+
+#[test]
+fn oversized_inline_audio_keeps_its_evidence_across_review_checkpoints() {
+    let url = "x".repeat(MAX_BYTES_PER_KIND);
+    let clip = json!({"type":"input_audio", "audio_url":url});
+    let frame = json!({"type":"input_image", "image_url":url});
+    let source = AudioReference::Inline { audio_url: url };
+    let slot = AudioReference::Inline {
+        audio_url: String::new(),
+    };
+    let mut history = TranscriptHistory::default();
+    for item in [
+        json!({"type":"message", "role":"user", "content":[clip]}),
+        json!({"type":"function_call_output", "call_id":"listen", "output":[frame, clip]}),
+    ] {
+        let mut original = ResponseItemEnvelope::new(serde_json::from_value(item).unwrap());
+        original
+            .metadata
+            .get_or_insert_default()
+            .inline_audio_transcripts = vec![Some("A recording".into())];
+        history.record(&original);
+        assert_eq!(original.item.audio_references().next(), Some(&source));
+    }
+
+    let encoded = serde_json::to_vec(&history.checkpoint()).unwrap();
+    assert!(encoded.len() < 1024);
+    let checkpoint: GuardianHistoryCheckpoint = serde_json::from_slice(&encoded).unwrap();
+    let mut restored = TranscriptHistory::default();
+    restored.reset(&checkpoint.0);
+    assert_eq!(restored.reviewable_items().count(), 2);
+    for entry in restored.reviewable_items() {
+        assert_eq!(entry.item.audio_references().next(), Some(&slot));
+        assert_eq!(
+            entry.metadata.as_ref().unwrap().inline_audio_transcripts,
+            vec![Some("A recording".into())]
+        );
+    }
+}
+
+#[test]
+fn review_projection_keeps_small_frames_and_captions_in_place() {
+    let frame = json!({"type":"input_image", "image_url":"data:image/png;base64,AA=="});
+    let caption = json!({"type":"input_text", "text":"Before the recording"});
+    let clip = json!({"type":"input_audio", "audio_url":"data:audio/wav;base64,AA=="});
+    let slot = json!({"type":"input_audio", "audio_url":""});
+    let file = json!({"type":"input_audio", "file_id":"file_speech"});
+    let mut history = TranscriptHistory::default();
+    let mut expected = Vec::new();
+    for (mut value, field) in [
+        (json!({"type":"message", "role":"user"}), "content"),
+        (
+            json!({"type":"function_call_output", "call_id":"listen", "name":"recording"}),
+            "output",
+        ),
+        (
+            json!({"type":"custom_tool_call_output", "call_id":"watch"}),
+            "output",
+        ),
+    ] {
+        value[field] = json!([frame, caption, clip, file, clip]);
+        let mut envelope =
+            ResponseItemEnvelope::new(serde_json::from_value(value.clone()).unwrap());
+        envelope
+            .metadata
+            .get_or_insert_default()
+            .inline_audio_transcripts = vec![Some("First".into()), Some("Second".into())];
+        history.record(&envelope);
+        value[field] = json!([frame, caption, slot, file, slot]);
+        expected.push(ResponseItemEnvelope {
+            item: serde_json::from_value(value).unwrap(),
+            metadata: envelope.metadata,
+        });
+    }
+    assert_eq!(
+        history.reviewable_items().collect::<Vec<_>>(),
+        expected.iter().collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -190,4 +320,42 @@ fn rollback_discards_assistant_sources_without_ordering_in_old_backups() {
     history.reset([&original, &assistant, &boundary]);
     history.truncate_before(&boundary);
     assert_eq!(history.items().collect::<Vec<_>>(), vec![&original.item]);
+}
+
+#[test]
+fn elastic_storage_keeps_full_entries_past_the_fixed_count_bound_and_on_replay() {
+    const ENTRY_COUNT: usize = MAX_ITEMS_PER_KIND + 1;
+    let entries: Vec<ResponseItemEnvelope> = (0..ENTRY_COUNT)
+        .flat_map(|index| {
+            let text = index.to_string();
+            [message(&text).into(), tool(&text).into()]
+        })
+        .collect();
+    let mut history = TranscriptHistory::new(/*generation*/ 0, ContextBudgeting::Elastic);
+    history.reset(entries.iter());
+    let expected = GuardianHistoryCheckpoint(entries);
+    assert_eq!(history.checkpoint(), expected);
+
+    let mut restored = TranscriptHistory::new(history.generation(), ContextBudgeting::Elastic);
+    restored.reset(expected.0.iter());
+    assert_eq!(restored.checkpoint(), expected);
+}
+
+#[test]
+fn elastic_byte_overflow_evicts_whole_non_user_entries_to_the_low_watermark() {
+    const SMALL_TOOL_BYTES: usize = MAX_BYTES_PER_KIND / 4;
+    const LARGE_TOOL_BYTES: usize = SMALL_TOOL_BYTES + SMALL_TOOL_BYTES / 2;
+    const EXISTING_TOOL_COUNT: usize = 3;
+    let user = message("Keep the original user instruction complete.");
+    let older = tool(&"x".repeat(SMALL_TOOL_BYTES));
+    let newest = tool(&"y".repeat(LARGE_TOOL_BYTES));
+    let mut history = TranscriptHistory::new(/*generation*/ 0, ContextBudgeting::Elastic);
+    history.record(&user.clone().into());
+    for _ in 0..EXISTING_TOOL_COUNT {
+        history.record(&older.clone().into());
+    }
+    let generation = history.generation();
+    history.record(&newest.clone().into());
+    assert_eq!(history.items().collect::<Vec<_>>(), vec![&user, &newest]);
+    assert!(history.generation() > generation);
 }

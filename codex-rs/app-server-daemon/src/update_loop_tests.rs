@@ -15,6 +15,8 @@ use super::manual_update::run as manual_update_once;
 #[cfg(unix)]
 use crate::Daemon;
 #[cfg(unix)]
+use crate::RestartIfRunningOutcome;
+#[cfg(unix)]
 use crate::UpdateOutput;
 #[cfg(unix)]
 use crate::UpdateStatus;
@@ -202,7 +204,8 @@ async fn explicit_update_migrates_running_and_stopped_installations() {
         if local {
             let package = root.join("releases/local-development");
             std::fs::create_dir(&package).unwrap();
-            std::fs::copy(&legacy.managed_codex_bin, package.join("ore")).unwrap();
+            codex_utils_cargo_bin::copy_executable(&legacy.managed_codex_bin, &package.join("ore"))
+                .unwrap();
             std::fs::remove_file(root.join("current")).unwrap();
             std::os::unix::fs::symlink(&package, root.join("current")).unwrap();
             std::fs::remove_file(root.join("auto-update-version")).unwrap();
@@ -413,8 +416,6 @@ async fn cancelling_installer_stops_children_and_releases_fallback_lock() {
 
 #[cfg(unix)]
 fn manual_update_daemon(home: &TempDir) -> (Daemon, String) {
-    use std::os::unix::fs::PermissionsExt;
-
     let target = if cfg!(target_os = "macos") {
         format!("{}-apple-darwin", std::env::consts::ARCH)
     } else {
@@ -424,13 +425,11 @@ fn manual_update_daemon(home: &TempDir) -> (Daemon, String) {
     let standalone = home.path().join("packages/standalone");
     let bin = standalone.join("releases").join(&release).join("ore");
     std::fs::create_dir_all(bin.parent().expect("binary parent")).expect("release directory");
-    std::fs::write(
+    codex_utils_cargo_bin::write_executable(
         &bin,
-        b"#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo codex 1.0.0; else exec sleep 30; fi\n",
+        "#!/bin/sh\nif [ \"$1\" = '--version' ]; then echo codex 1.0.0; else exec sleep 30; fi\n",
     )
     .expect("managed binary");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
-        .expect("executable binary");
     std::os::unix::fs::symlink(format!("releases/{release}"), standalone.join("current"))
         .expect("current release");
     std::fs::write(standalone.join("auto-update-version"), &release).expect("latest marker");
@@ -509,6 +508,46 @@ async fn manual_request_retries_after_updater_replacement() {
         expected
     );
     server.await.expect("replacement task");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_request_accepts_maximum_installer_stderr_detail() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let home = TempDir::new().expect("home");
+    let (daemon, _) = manual_update_daemon(&home);
+    let socket_path = daemon.manual_update_socket_path();
+    codex_uds::prepare_private_socket_directory(socket_path.parent().expect("socket parent"))
+        .await
+        .expect("socket directory");
+    let mut listener = codex_uds::UnixListener::bind(&socket_path)
+        .await
+        .expect("updater socket");
+    let expected_suffix = "installer failed";
+    let message = format!(
+        "standalone updater failed:\n{}{}",
+        "\0".repeat(super::INSTALLER_STDERR_TAIL_BYTES),
+        expected_suffix,
+    );
+    let response = serde_json::to_vec(&Err::<UpdateOutput, _>(message)).expect("serialize error");
+    assert!(response.len() < super::manual_update::MAX_RESPONSE_BYTES as usize);
+    let server = tokio::spawn(async move {
+        let mut connection = listener.accept().await.expect("request connection");
+        let mut request = [0; 7];
+        connection.read_exact(&mut request).await.expect("request");
+        connection
+            .write_all(&response)
+            .await
+            .expect("send response");
+    });
+
+    let error = super::manual_update::request(&daemon)
+        .await
+        .expect_err("manual update should fail");
+    assert!(error.to_string().ends_with(expected_suffix));
+    server.await.expect("server task");
 }
 
 #[cfg(unix)]
@@ -676,8 +715,144 @@ async fn test_control_server(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn scheduled_no_op_preserves_daemon_and_hands_off_stale_updater() {
+    let home = TempDir::new().expect("home");
+    let (mut daemon, release) = manual_update_daemon(&home);
+    let root = home.path().join("packages/app-server-daemon");
+    std::fs::rename(home.path().join("packages/standalone"), &root).unwrap();
+    daemon = daemon.current_installation().unwrap();
+    let stale = root
+        .join("releases")
+        .join(release.replace("1.0.0", "0.8.0"));
+    std::fs::create_dir_all(stale.join("bin")).unwrap();
+    std::fs::copy(&daemon.managed_codex_bin, stale.join("bin/ore")).unwrap();
+    std::fs::write(
+        stale.join("codex-package.json"),
+        serde_json::json!({
+            "version": "0.8.0",
+            "target": release.strip_prefix("1.0.0-").unwrap(),
+            "entrypoint": "bin/ore"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    crate::release_pruning::record_selection(&root, /*previous*/ None).unwrap();
+    let settings = crate::settings::DaemonSettings::default();
+    let backend = crate::backend::pid_backend(daemon.backend_paths(&settings));
+    backend.start().await.expect("start daemon");
+    let server = test_control_server(&daemon, home.path()).await;
+    let pid_record = std::fs::read(&daemon.pid_file).expect("daemon PID record");
+    let no_op = FakeInstallerHttp::new(InstallerResponse::Success(
+        b"# CODEX_INSTALL_IF_LATEST CODEX_INSTALL_DAEMON_ONLY\nexit 0\n".to_vec(),
+    ));
+
+    let outcome = super::update_once(
+        &no_op,
+        &daemon,
+        &executable_identity_from_reader(&b"stale updater"[..]).expect("updater identity"),
+        &mut test_terminate(),
+        super::UpdateTrigger::Scheduled,
+    )
+    .await
+    .expect("scheduled update");
+
+    assert!(matches!(
+        outcome,
+        (
+            super::UpdateLoopControl::Continue,
+            Some(RestartIfRunningOutcome::AlreadyCurrent)
+        )
+    ));
+    assert_eq!(
+        std::fs::read(&daemon.pid_file).expect("daemon PID record"),
+        pid_record
+    );
+    assert!(daemon.managed_codex_bin.is_file());
+    assert!(!stale.exists());
+    backend.stop().await.expect("stop daemon");
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn scheduled_resource_only_update_restarts_daemon() {
+    let home = TempDir::new().expect("home");
+    let (daemon, release) = manual_update_daemon(&home);
+    let settings = crate::settings::DaemonSettings::default();
+    let backend = crate::backend::pid_backend(daemon.backend_paths(&settings));
+    backend.start().await.expect("start daemon");
+    let server = test_control_server(&daemon, home.path()).await;
+    let previous_pid_record = std::fs::read(&daemon.pid_file).expect("daemon PID record");
+    let root = home.path().join("packages/standalone");
+    let next_release = release.replacen("1.0.0", "1.0.1", 1);
+    let installer = FakeInstallerHttp::new(InstallerResponse::Success(
+        format!(
+            "#!/bin/sh\n# CODEX_INSTALL_IF_LATEST\nmkdir -p '{root}/releases/{next_release}'\ncp '{root}/releases/{release}/ore' '{root}/releases/{next_release}/ore'\nln -sfn 'releases/{next_release}' '{root}/current'\nprintf '{next_release}' > '{root}/auto-update-version'\n",
+            root = root.display(),
+        )
+        .into_bytes(),
+    ));
+
+    let outcome = super::update_once(
+        &installer,
+        &daemon,
+        &executable_identity(&daemon.managed_codex_bin)
+            .await
+            .expect("updater identity"),
+        &mut test_terminate(),
+        super::UpdateTrigger::Scheduled,
+    )
+    .await
+    .expect("scheduled update");
+
+    assert!(matches!(
+        outcome,
+        (
+            super::UpdateLoopControl::Continue,
+            Some(RestartIfRunningOutcome::Restarted)
+        )
+    ));
+    assert_ne!(
+        std::fs::read(&daemon.pid_file).expect("daemon PID record"),
+        previous_pid_record
+    );
+    backend.stop().await.expect("stop daemon");
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn manual_update_restarts_managed_daemon_with_automatic_updates_disabled() {
     check_manual_update_restart("standalone").await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn readiness_waits_for_a_slow_managed_daemon() {
+    let home = TempDir::new().unwrap();
+    let (daemon, _) = manual_update_daemon(&home);
+    let settings = crate::settings::DaemonSettings::default();
+    let backend = crate::backend::pid_backend(daemon.backend_paths(&settings));
+    backend.start().await.unwrap();
+
+    tokio::time::pause();
+    // The process is alive but has no listening socket throughout the first deadline.
+    let error = daemon.wait_until_ready().await.unwrap_err();
+    assert_eq!(
+        crate::telemetry::StartError::from(error).failure_reason(),
+        "readiness_timeout"
+    );
+    let (ready, listener) = tokio::join!(daemon.wait_until_ready(), async {
+        // Model a cold start that takes longer than the old Linux readiness deadline.
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::resume();
+        test_control_server(&daemon, home.path())
+            .await
+            .abort_handle()
+    });
+    backend.stop().await.unwrap();
+    listener.abort();
+    assert_eq!(ready.unwrap().app_server_version, "1.0.0");
 }
 
 #[cfg(unix)]
@@ -698,7 +873,7 @@ async fn daemon_start_and_restart_preserve_launch_features() {
         r#"{"featureOverrides":{"auth_elicitation":true},"updater":{"autoUpdateEnabled":false}}"#,
     )
     .unwrap();
-        std::fs::write(&daemon.managed_codex_bin, format!(
+        codex_utils_cargo_bin::write_executable(&daemon.managed_codex_bin, &format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]; then echo codex 1.0.0; exit; fi\nif [ \"$3\" = --help ]; then exit; fi\nprintf '%s\\n' \"$@\" > '{}'\nexec sleep 30\n",
         args_path.display(),
     )).unwrap();
@@ -741,7 +916,7 @@ async fn daemon_start_and_restart_preserve_launch_features() {
         );
         assert_eq!(std::fs::read_to_string(&args_path).unwrap(), expected);
         std::fs::remove_file(&args_path).unwrap();
-        let restarted = daemon.restart().await;
+        let restarted = daemon.restart(&std::collections::BTreeMap::new()).await;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(/*secs*/ 10);
         while std::fs::read_to_string(&args_path).ok().as_deref() != Some(expected)
             && tokio::time::Instant::now() < deadline
@@ -974,17 +1149,15 @@ async fn check_manual_update_restart(package_directory: &str) {
     let no_op = FakeInstallerHttp::new(InstallerResponse::Success(
         b"#!/bin/sh\n# CODEX_INSTALL_IF_LATEST CODEX_INSTALL_DAEMON_ONLY\nexit 0\n".to_vec(),
     ));
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(
-            daemon
-                .current_managed_codex_bin()
-                .expect("current executable"),
-        )
-        .expect("managed executable")
-        .write_all(b"\n# same-version replacement\n")
-        .expect("replace binary bytes");
+    let bin = daemon
+        .current_managed_codex_bin()
+        .expect("current executable");
+    let contents = std::fs::read_to_string(&bin).expect("managed executable");
+    codex_utils_cargo_bin::write_executable(
+        &bin,
+        &format!("{contents}\n# same-version replacement\n"),
+    )
+    .expect("replace binary bytes");
     let output = manual_update_once(
         &no_op,
         &daemon,
@@ -1025,20 +1198,60 @@ Test-Installer
     .await
     .expect("installer succeeds");
     let failing = FakeInstallerHttp::new(InstallerResponse::Success(
-        b"throw 'installer failed'".to_vec(),
+        b"throw ([string][char]0x00E9 + 'chec installation')".to_vec(),
     ));
     let script = super::fetch_installer_script(&failing)
         .await
         .expect("fetch failing installer");
-    assert!(
-        super::run_installer_script(
-            &script,
-            super::InstallerMode::RestoreProduction("0.150.0-x86_64-pc-windows-msvc"),
-            std::path::Path::new("packages/app-server-daemon")
-        )
-        .await
-        .is_err()
+    let error = super::run_installer_script(
+        &script,
+        super::InstallerMode::RestoreProduction("0.150.0-x86_64-pc-windows-msvc"),
+        std::path::Path::new("packages/app-server-daemon"),
+    )
+    .await
+    .err()
+    .expect("installer should fail");
+    assert!(error.to_string().contains("échec installation"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installer_failure_includes_stderr() {
+    let script = format!(
+        "printf 'discard me{}' >&2\nprintf 'installer failed' >&2\nexit 1\n",
+        "x".repeat(super::INSTALLER_STDERR_TAIL_BYTES),
     );
+    let error = super::run_installer_script(
+        script.as_bytes(),
+        super::InstallerMode::Update("0.150.0-x86_64-unknown-linux-gnu"),
+        std::path::Path::new("packages/app-server-daemon"),
+        futures::future::pending(),
+    )
+    .await
+    .err()
+    .expect("installer should fail");
+    let error = error.to_string();
+    assert!(error.contains("installer failed"));
+    assert!(!error.contains("discard me"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn installer_failure_preserves_stderr_before_drain_timeout() {
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        super::run_installer_script(
+            b"printf 'installer failed' >&2\nsleep 5 &\nexit 1\n",
+            super::InstallerMode::Update("0.150.0-x86_64-unknown-linux-gnu"),
+            std::path::Path::new("packages/app-server-daemon"),
+            futures::future::pending(),
+        ),
+    )
+    .await
+    .expect("stderr drain should time out")
+    .err()
+    .expect("installer should fail");
+    assert!(error.to_string().contains("installer failed"));
 }
 
 #[cfg(unix)]

@@ -2,6 +2,8 @@
 mod capability_roots;
 #[path = "guardian_environments_tests.rs"]
 mod guardian_environments;
+#[path = "remote_env_required_skills_tests.rs"]
+mod required_skills;
 #[path = "remote_env_spawn_tests.rs"]
 pub(super) mod spawn_tests;
 
@@ -13,7 +15,6 @@ use codex_api::AuthProvider;
 use codex_config::types::ApprovalsReviewer;
 use codex_core::CodexThreadSettingsOverrides;
 use codex_core::EnvironmentConfig;
-use codex_core::EnvironmentNetworkPolicy;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
@@ -24,6 +25,7 @@ use codex_core::config::Constrained;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_exec_server::CopyOptions;
 use codex_exec_server::CreateDirectoryOptions;
+use codex_exec_server::EnvironmentObservedStatus;
 use codex_exec_server::EnvironmentReadyInfo;
 use codex_exec_server::ExecServerError;
 use codex_exec_server::ExecServerRuntimeOptions;
@@ -49,6 +51,8 @@ use codex_history::RolloutItem;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_network_proxy::NetworkProxyConfig;
+use codex_network_proxy::environment_policy_from_config;
+use codex_protocol::approvals::GuardianAssessmentStatus;
 use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::CollaborationMode;
@@ -59,7 +63,11 @@ use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::FileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::models::SandboxPermissions;
+use codex_protocol::models::input_text;
+use codex_protocol::openai_models::GuardianModelPolicy;
+use codex_protocol::openai_models::GuardianReviewMode;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
@@ -75,6 +83,8 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::TurnEnvironmentRequest;
+use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::protocol::TurnSettingsUpdate;
@@ -87,6 +97,7 @@ use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
+use core_test_support::AnswerPrompt;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use core_test_support::TestTargetOs;
@@ -112,6 +123,7 @@ use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::environment_config_for_selection;
 use core_test_support::test_codex::local;
+use core_test_support::test_codex::local_request;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::test_codex::turn_permission_fields;
@@ -119,6 +131,7 @@ use core_test_support::test_docker_container_name;
 use core_test_support::test_target_os;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
+use core_test_support::wait_for_event_with_timeout;
 use futures::SinkExt;
 use futures::StreamExt;
 use futures::future::BoxFuture;
@@ -141,6 +154,7 @@ use tempfile::TempDir;
 use test_case::test_case;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::accept_async;
@@ -182,14 +196,21 @@ impl ContextContributor for ReadyCapabilityRootsTestExtension {
         &'a self,
         input: WorldStateContributionInput<'a>,
     ) -> ExtensionFuture<'a, Vec<WorldStateSectionContribution>> {
+        let roots = input
+            .step_store
+            .get::<Vec<codex_exec_server::ResolvedSelectedCapabilityRoot>>()
+            .expect("captured capability roots should be present in step state");
+        let selected_roots = roots
+            .iter()
+            .map(|root| root.selected_root().clone())
+            .collect::<Vec<_>>();
         if let Some(observed_roots) = &self.observed_roots {
             observed_roots
                 .lock()
                 .expect("observed capability roots should not be poisoned")
-                .push(input.ready_selected_capability_roots.to_vec());
+                .push(selected_roots.clone());
         }
-        let root_ids = input
-            .ready_selected_capability_roots
+        let root_ids = selected_roots
             .iter()
             .map(|root| root.id.clone())
             .collect::<Vec<_>>();
@@ -203,7 +224,7 @@ impl ContextContributor for ReadyCapabilityRootsTestExtension {
                         Some(RenderedWorldStateFragment::new(
                             "user",
                             ("<ready_capability_roots>", "</ready_capability_roots>"),
-                            body.clone(),
+                            input_text(body.clone()),
                         )),
                     )
                 },
@@ -240,7 +261,7 @@ async fn submit_turn_with_approval_and_environments(
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(turn_environment_selections),
+                environments: Some(turn_environment_selections.into_requests()),
                 approval_policy: Some(approval_policy),
                 approvals_reviewer: Some(ApprovalsReviewer::User),
                 sandbox_policy: Some(SandboxPolicy::new_read_only_policy()),
@@ -390,6 +411,13 @@ async fn remote_test_env_exposes_target_shell_and_exec_guidance_to_model() -> Re
             .find(|line| line.trim_start().starts_with("<shell>"))
             .map(str::trim),
         Some(expected_shell),
+    );
+    let login_description = exec_command["parameters"]["properties"]["login"]["description"]
+        .as_str()
+        .context("login should have a description")?;
+    assert_eq!(
+        login_description.contains("In PowerShell, false skips profiles."),
+        expected_shell == "<shell>powershell</shell>",
     );
 
     Ok(())
@@ -601,10 +629,11 @@ async fn environment_permissions_follow_configuration_ownership() -> Result<()> 
     submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
-            environments: Some(TurnEnvironmentSelections::new(
+            environments: Some(TurnEnvironmentRequests::new(
                 test.config.cwd.clone(),
-                vec![TurnEnvironmentSelection {
+                vec![TurnEnvironmentRequest {
                     config: EnvironmentConfigState::Ready(EnvironmentConfig {
+                        environment_hooks: Default::default(),
                         allow_login_shell: test.config.permissions.allow_login_shell,
                         workspace_roots: selection.workspace_roots.clone(),
                         permission_profile: owner_permission_profile,
@@ -613,11 +642,12 @@ async fn environment_permissions_follow_configuration_ownership() -> Result<()> 
                         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                         use_legacy_landlock: test.config.features.use_legacy_landlock(),
                         exec_policy: None,
+                        plugins: Default::default(),
                         mcp_policy: None,
                         network_policy: None,
                         selected_capability_roots: Vec::new(),
                     }),
-                    ..selection.clone()
+                    ..selection.clone().into_request()
                 }],
             )),
             ..Default::default()
@@ -696,21 +726,12 @@ async fn environment_permissions_follow_configuration_ownership() -> Result<()> 
             _ => None,
         })
         .context("owner turn context")?;
-    assert!(
-        turn_context
-            .workspace_roots
-            .as_ref()
-            .is_some_and(|roots| roots.contains(&owner_profile_workspace_root))
-    );
     assert_eq!(
         (
             turn_context.permission_profile,
             turn_context.active_permission_profile
         ),
-        (
-            Some(PermissionProfile::read_only()),
-            Some(owner_active_profile)
-        )
+        (PermissionProfile::read_only(), Some(owner_active_profile))
     );
 
     Ok(())
@@ -802,14 +823,13 @@ async fn executor_profile_roots_survive_settings_restore_and_turn_recording() ->
             _ => None,
         })
         .context("recorded turn context")?;
-    // The rollout retains compiled permissions, not the unprojectable root list.
+    // The rollout retains compiled permissions.
     assert_eq!(
         (
             context.permission_profile,
             context.active_permission_profile,
-            context.workspace_roots
         ),
-        (Some(expected_profile), Some(active_profile), None)
+        (expected_profile, Some(active_profile))
     );
     Ok(())
 }
@@ -909,6 +929,15 @@ async fn settings_update_does_not_retarget_active_turn_environment() -> Result<(
     )
     .await;
     let mut builder = test_codex().with_config(|config| {
+        config
+            .permissions
+            .set_permission_profile(PermissionProfile::workspace_write_with(
+                &[],
+                NetworkSandboxPolicy::Restricted,
+                /*exclude_tmpdir_env_var*/ true,
+                /*exclude_slash_tmp*/ true,
+            ))
+            .expect("workspace permissions");
         assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
         assert!(
             config
@@ -940,7 +969,7 @@ async fn settings_update_does_not_retarget_active_turn_environment() -> Result<(
     let preview = test
         .codex
         .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-            environments: Some(next_environments.clone()),
+            environments: Some(next_environments.clone().into_requests()),
             ..Default::default()
         })
         .await?;
@@ -958,7 +987,7 @@ async fn settings_update_does_not_retarget_active_turn_environment() -> Result<(
     submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
-            environments: Some(next_environments.clone()),
+            environments: Some(next_environments.clone().into_requests()),
             ..Default::default()
         },
     )
@@ -974,10 +1003,20 @@ async fn settings_update_does_not_retarget_active_turn_environment() -> Result<(
     );
     assert_eq!(snapshot.cwd(), &next_cwd);
     assert_eq!(snapshot.workspace_roots, vec![next_cwd.clone()]);
+    let policy = snapshot.permission_profile.file_system_sandbox_policy();
+    assert_eq!(
+        [
+            next_cwd.join("ordinary.txt"),
+            next_cwd.join(".git/config"),
+            initial_cwd.join("ordinary.txt"),
+        ]
+        .map(|path| policy.can_write_local_path_with_cwd(path.as_path(), next_cwd.as_path())),
+        [true, false, false],
+    );
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -985,7 +1024,7 @@ async fn settings_update_does_not_retarget_active_turn_environment() -> Result<(
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1074,6 +1113,7 @@ async fn active_environment_update_waits_for_a_configured_executor_to_connect(
         .cwd
         .join("remote-workspace")?;
     let mut remote_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
         environment_id: remote_environment_id.to_string(),
         cwd: remote_cwd.clone(),
         workspace_roots: vec![remote_cwd.clone()],
@@ -1100,7 +1140,7 @@ async fn active_environment_update_waits_for_a_configured_executor_to_connect(
         .submit(Op::TurnSettings {
             turn_id: request.turn_id.clone(),
             update: TurnSettingsUpdate {
-                environments: Some(vec![remote_selection.clone()]),
+                environments: Some(vec![remote_selection.clone().into_request()]),
                 ..Default::default()
             },
             reply,
@@ -1113,9 +1153,9 @@ async fn active_environment_update_waits_for_a_configured_executor_to_connect(
             .await?;
     }
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1123,7 +1163,7 @@ async fn active_environment_update_waits_for_a_configured_executor_to_connect(
                     },
                 )]),
             },
-        })
+        )
         .await?;
 
     assert!(
@@ -1158,7 +1198,7 @@ async fn active_environment_update_waits_for_a_configured_executor_to_connect(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_executor_promotes_primary_environment_when_startup_completes() -> Result<()> {
+async fn deferred_executor_updates_only_its_own_context_when_startup_completes() -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = start_mock_server().await;
     let apps = core_test_support::apps_test_server::AppsTestServer::mount(&server).await?;
@@ -1173,6 +1213,20 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
             ]),
             sse(vec![
                 ev_response_created("before-promotion"),
+                ev_function_call(
+                    "ambiguous-command",
+                    "exec_command",
+                    r#"{"cmd":"echo wrong-executor"}"#,
+                ),
+                ev_apply_patch_custom_tool_call(
+                    "ambiguous-patch",
+                    "*** Begin Patch\n*** Add File: ambiguous.txt\n+wrong executor\n*** End Patch",
+                ),
+                ev_function_call(
+                    "unavailable-command",
+                    "exec_command",
+                    r#"{"cmd":"echo wrong-executor","environment_id":"remote"}"#,
+                ),
                 ev_function_call(
                     "pause-for-environment",
                     "request_user_input",
@@ -1219,6 +1273,10 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
                 )]))
                 .expect("set MCP server");
             config.project_doc_max_bytes = 0;
+            config
+                .features
+                .enable(Feature::PerEnvironmentContext)
+                .unwrap();
             assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
             assert!(
                 config
@@ -1230,6 +1288,7 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
     let test = builder.build_with_remote_and_local_env(&server).await?;
     let local_selection = local(test.config.cwd.clone());
     let remote_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
         cwd: PathUri::from_abs_path(&test.config.cwd),
         workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
@@ -1244,13 +1303,16 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
     test.codex
         .start_or_steer_turn(
             TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "wait for the primary environment".into(),
+                text: "wait for the remote environment".into(),
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![remote_selection, local_selection],
+                    vec![
+                        remote_selection.into_request(),
+                        local_selection.into_request(),
+                    ],
                 )),
                 ..Default::default()
             }),
@@ -1268,8 +1330,8 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
         .into_iter()
         .rfind(|text| text.contains("<environment_context>"))
         .context("starting environment context")?;
-    assert!(initial_context.contains("<environment id=\"local\" primary=\"true\">"));
-    assert!(initial_context.contains("<environment id=\"remote\" primary=\"false\">"));
+    assert!(initial_context.contains("<environment id=\"local\">"));
+    assert!(initial_context.contains("<environment id=\"remote\">"));
     assert!(initial_context.contains("<status>starting</status>"));
     assert!(
         requests[1]
@@ -1322,9 +1384,9 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
     });
     core_test_support::wait_for_mcp_server(&test.codex, "deferred").await?;
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -1332,7 +1394,7 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -1345,13 +1407,37 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
             .tool_by_name("mcp__deferred", "calendar_list_events")
             .is_some()
     );
+    let (patch_error, _) = requests[2]
+        .custom_tool_call_output_content_and_success("ambiguous-patch")
+        .unwrap();
+    assert_eq!(
+        patch_error.as_deref(),
+        Some(
+            "Multiple environments are attached. Add `*** Environment ID: <id>` on its own line immediately after `*** Begin Patch` with an ID from `<environment_context>`."
+        )
+    );
+    for (id, expected) in [
+        (
+            "ambiguous-command",
+            "environment_id is required when multiple environments are selected.",
+        ),
+        (
+            "unavailable-command",
+            "Selected environment `remote` is unavailable.",
+        ),
+    ] {
+        let (output, _) = requests[2]
+            .function_call_output_content_and_success(id)
+            .unwrap();
+        assert_eq!(output.as_deref(), Some(expected));
+    }
     let updated_context = requests[2]
         .message_input_texts("user")
         .into_iter()
         .rfind(|text| text.contains("<environment_context>"))
-        .context("updated primary environment context")?;
-    assert!(updated_context.contains("<environment id=\"local\" primary=\"false\">"));
-    assert!(updated_context.contains("<environment id=\"remote\" primary=\"true\">"));
+        .context("updated remote environment context")?;
+    assert!(!updated_context.contains("<environment id=\"local\""));
+    assert!(updated_context.contains("<environment id=\"remote\">"));
     assert!(updated_context.contains("<shell>zsh</shell>"));
 
     test.codex.ensure_rollout_materialized().await;
@@ -1367,12 +1453,12 @@ async fn deferred_executor_promotes_primary_environment_when_startup_completes()
             _ => None,
         })
         .find(|patch| {
-            patch.pointer("/environments/environments/remote/is_primary") == Some(&json!(true))
+            patch.pointer("/environments/environments/remote/status") == Some(&json!("available"))
         })
-        .context("primary environment World State patch")?;
+        .context("environment readiness patch")?;
     assert_eq!(
-        world_state_patch.pointer("/environments/environments/local/is_primary"),
-        Some(&Value::Null)
+        world_state_patch.pointer("/environments/environments/local"),
+        None
     );
 
     executor.abort();
@@ -1400,7 +1486,9 @@ async fn read_exec_server_json(websocket: &mut WebSocketStream<TcpStream>) -> Va
     }
 }
 
-async fn accept_initialized_exec_server(listener: TcpListener) -> WebSocketStream<TcpStream> {
+pub(super) async fn accept_initialized_exec_server(
+    listener: TcpListener,
+) -> WebSocketStream<TcpStream> {
     let (stream, _) = listener.accept().await.expect("connection");
     let mut websocket = accept_async(stream).await.expect("websocket handshake");
 
@@ -1439,12 +1527,7 @@ async fn send_environment_info(websocket: &mut WebSocketStream<TcpStream>) {
         .expect("environment info response");
 }
 
-async fn serve_environment_info(listener: TcpListener) {
-    let mut websocket = accept_initialized_exec_server(listener).await;
-    send_environment_info(&mut websocket).await;
-}
-
-async fn serve_environment_with_agents_md(
+pub(super) async fn serve_environment_with_agents_md(
     listener: TcpListener,
     contents: &str,
     attach: tokio::sync::oneshot::Receiver<()>,
@@ -1461,12 +1544,30 @@ async fn serve_environment_with_instruction_files(
     contents: &str,
     skill: Option<&str>,
     attach: tokio::sync::oneshot::Receiver<()>,
-    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
 ) -> usize {
     let mut websocket = accept_initialized_exec_server(listener).await;
     attach.await.expect("attach signal");
     send_environment_info(&mut websocket).await;
+    serve_instruction_file_requests(
+        websocket,
+        contents,
+        skill,
+        /*file*/ None,
+        shutdown,
+        Duration::ZERO,
+    )
+    .await
+}
 
+pub(super) async fn serve_instruction_file_requests(
+    mut websocket: WebSocketStream<TcpStream>,
+    contents: &str,
+    skill: Option<&str>,
+    file: Option<(&str, &[u8])>,
+    mut shutdown: tokio::sync::oneshot::Receiver<()>,
+    delay: Duration,
+) -> usize {
     let mut agents_md_reads = 0;
     loop {
         let request = tokio::select! {
@@ -1476,6 +1577,12 @@ async fn serve_environment_with_instruction_files(
         let is_agents_md = request["params"]["path"]
             .as_str()
             .is_some_and(|path| path.ends_with("/AGENTS.md"));
+        if is_agents_md && agents_md_reads == 0 && !delay.is_zero() {
+            // Advance only while the executor holds the reply, leaving socket I/O on real time.
+            tokio::time::pause();
+            tokio::time::advance(delay).await;
+            tokio::time::resume();
+        }
         let is_skill_root = skill.is_some()
             && request["params"]["path"]
                 .as_str()
@@ -1489,6 +1596,8 @@ async fn serve_environment_with_instruction_files(
                 "id": request["id"],
                 "result": { "path": request["params"]["path"] }
             }),
+            // A skill walk queued behind a stalled instruction read never gets a reply.
+            Some("fs/walk") if is_skill_root && !delay.is_zero() => continue,
             Some("fs/walk") => {
                 let root = request["params"]["path"].as_str().expect("walk root");
                 let entries = if is_skill_root {
@@ -1532,6 +1641,14 @@ async fn serve_environment_with_instruction_files(
                 "id": request["id"],
                 "error": { "code": -32004, "message": "not found" }
             }),
+            Some("fs/readFile")
+                if file.is_some_and(|(path, _)| request["params"]["path"] == path) =>
+            {
+                json!({
+                    "id": request["id"],
+                    "result": { "dataBase64": BASE64_STANDARD.encode(file.expect("file contents").1) }
+                })
+            }
             Some("fs/readFile") if is_agents_md => {
                 agents_md_reads += 1;
                 json!({
@@ -1560,6 +1677,7 @@ fn tool_names(body: &Value) -> Vec<String> {
 #[derive(Default)]
 struct FailingNoiseConnectProvider {
     calls: AtomicUsize,
+    called: Notify,
 }
 
 impl NoiseRendezvousConnectProvider for FailingNoiseConnectProvider {
@@ -1568,6 +1686,7 @@ impl NoiseRendezvousConnectProvider for FailingNoiseConnectProvider {
         _: NoiseChannelPublicKey,
     ) -> BoxFuture<'_, std::result::Result<NoiseRendezvousConnectBundle, ExecServerError>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        self.called.notify_one();
         Box::pin(async {
             Err(ExecServerError::Protocol(
                 "test Noise connection failed".to_string(),
@@ -1597,6 +1716,7 @@ impl NoiseRendezvousConnectProvider for OfflineThenReadyNoiseConnectProvider {
             });
         }
         let bundle = NoiseRendezvousConnectBundle {
+            http_headers: Default::default(),
             websocket_url: self.websocket_url.clone(),
             environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
             executor_registration_id: "ready-first-registration".to_string(),
@@ -1610,11 +1730,13 @@ impl NoiseRendezvousConnectProvider for OfflineThenReadyNoiseConnectProvider {
 struct NoopRegistryAuthProvider;
 
 impl AuthProvider for NoopRegistryAuthProvider {
-    fn add_auth_headers(&self, _: &mut HeaderMap) {}
+    fn add_auth_headers(&self, _: &mut HeaderMap) -> Result<(), codex_api::AuthError> {
+        Ok(())
+    }
 }
 
 async fn wait_for_response_request_count(response_mock: &ResponseMock, expected_count: usize) {
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while response_mock.requests().len() < expected_count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1650,6 +1772,7 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
     for config in [
         EnvironmentConfigState::Pending,
         EnvironmentConfigState::Ready(EnvironmentConfig {
+            environment_hooks: Default::default(),
             allow_login_shell: false,
             workspace_roots: selection.workspace_roots.clone(),
             permission_profile: permission_profile.clone(),
@@ -1658,6 +1781,7 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
             windows_sandbox_type: test.config.permissions.windows_sandbox_type,
             use_legacy_landlock: test.config.features.use_legacy_landlock(),
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: vec![root("duplicate"), root("duplicate")],
@@ -1671,9 +1795,9 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
         let preview = test
             .codex
             .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![selection_override],
+                    vec![selection_override.into_request()],
                 )),
                 ..Default::default()
             })
@@ -1690,8 +1814,9 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
     let second = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(vec![TurnEnvironmentSelection {
+            environments: Some(vec![TurnEnvironmentRequest {
                 config: EnvironmentConfigState::Ready(EnvironmentConfig {
+                    environment_hooks: Default::default(),
                     allow_login_shell: true,
                     workspace_roots: selection.workspace_roots.clone(),
                     permission_profile: permission_profile.clone(),
@@ -1700,11 +1825,12 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
                     windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                     use_legacy_landlock: test.config.features.use_legacy_landlock(),
                     exec_policy: None,
+                    plugins: Default::default(),
                     mcp_policy: None,
                     network_policy: None,
                     selected_capability_roots: vec![root("startup-root"), root("second-root")],
                 }),
-                ..selection.clone()
+                ..selection.clone().into_request()
             }]),
             thread_extension_init: second_thread_init,
             ..StartThreadOptions::new(test.config.clone())
@@ -1714,10 +1840,11 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
     submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
-            environments: Some(TurnEnvironmentSelections::new(
+            environments: Some(TurnEnvironmentRequests::new(
                 test.config.cwd.clone(),
-                vec![TurnEnvironmentSelection {
+                vec![TurnEnvironmentRequest {
                     config: EnvironmentConfigState::Ready(EnvironmentConfig {
+                        environment_hooks: Default::default(),
                         allow_login_shell: false,
                         workspace_roots: selection.workspace_roots.clone(),
                         permission_profile: permission_profile.clone(),
@@ -1726,11 +1853,12 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
                         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                         use_legacy_landlock: test.config.features.use_legacy_landlock(),
                         exec_policy: None,
+                        plugins: Default::default(),
                         mcp_policy: None,
                         network_policy: None,
                         selected_capability_roots: vec![root("first-root")],
                     }),
-                    ..selection.clone()
+                    ..selection.clone().into_request()
                 }],
             )),
             ..Default::default()
@@ -1775,10 +1903,11 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
         }]);
         if index == 2 {
             request = request.with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![TurnEnvironmentSelection {
+                    vec![TurnEnvironmentRequest {
                         config: EnvironmentConfigState::Ready(EnvironmentConfig {
+                            environment_hooks: Default::default(),
                             allow_login_shell: false,
                             workspace_roots: selection.workspace_roots.clone(),
                             permission_profile: permission_profile.clone(),
@@ -1787,11 +1916,12 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
                             windows_sandbox_type: test.config.permissions.windows_sandbox_type,
                             use_legacy_landlock: test.config.features.use_legacy_landlock(),
                             exec_policy: None,
+                            plugins: Default::default(),
                             mcp_policy: None,
                             network_policy: None,
                             selected_capability_roots: vec![root("first-updated-root")],
                         }),
-                        ..selection.clone()
+                        ..selection.clone().into_request()
                     }],
                 )),
                 ..Default::default()
@@ -1827,46 +1957,50 @@ async fn shared_executor_keeps_ready_capability_roots_scoped_to_each_attachment(
         ]
     );
 
-    let login_shells = requests
-        .iter()
-        .map(|request| {
-            let body = request.body_json();
-            let exec_command = body["tools"]
-                .as_array()
-                .context("tools should be an array")?
-                .iter()
-                .find(|tool| tool["name"] == "exec_command")
-                .context("exec_command should be available")?;
-            Ok(exec_command["parameters"]["properties"]
-                .get("login")
-                .is_some())
-        })
-        .collect::<Result<Vec<_>>>()?;
-    assert_eq!(login_shells, vec![false, true, false, true]);
-
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_network_policy_rejects_unsupported_environment_authority() -> Result<()> {
     let server = start_mock_server().await;
-    let test = test_codex().build_with_auto_env(&server).await?;
+    let test = test_codex()
+        .with_config(|config| config.permissions.network = None)
+        .build_with_auto_env(&server)
+        .await?;
+    assert!(test.session_configured.network_proxy.is_none());
     let selections = test.codex.environment_selections().await;
     let selection = selections
         .first()
         .context("thread should select its executor environment")?;
+    // A local attachment cannot own policy even when its sandbox supports enforcement.
+    let (profile, expected) = if selection.environment_id == LOCAL_ENVIRONMENT_ID {
+        (
+            PermissionProfile::workspace_write(),
+            "attachment-owned network policy requires a remote executor",
+        )
+    } else {
+        (
+            PermissionProfile::Disabled,
+            "environment network policy requires managed network enforcement",
+        )
+    };
     let owner_config = EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: test.config.permissions.allow_login_shell,
         workspace_roots: selection.workspace_roots.clone(),
-        permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::Disabled),
+        permission_profile: PermissionProfileSnapshot::legacy(profile),
         shell_environment_policy: test.config.permissions.shell_environment_policy.clone(),
         windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
         use_legacy_landlock: test.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
-        network_policy: Some(EnvironmentNetworkPolicy::from_config(
-            &NetworkProxyConfig::default(),
+        network_policy: Some(environment_policy_from_config(
+            &NetworkProxyConfig {
+                enabled: true,
+                ..Default::default()
+            },
             /*managed_allowed_domains_only*/ true,
         )),
         selected_capability_roots: Vec::new(),
@@ -1874,11 +2008,11 @@ async fn owner_network_policy_rejects_unsupported_environment_authority() -> Res
     let preview_error = test
         .codex
         .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-            environments: Some(TurnEnvironmentSelections::new(
+            environments: Some(TurnEnvironmentRequests::new(
                 test.config.cwd.clone(),
-                vec![TurnEnvironmentSelection {
+                vec![TurnEnvironmentRequest {
                     config: EnvironmentConfigState::Ready(owner_config.clone()),
-                    ..selection.clone()
+                    ..selection.clone().into_request()
                 }],
             )),
             ..Default::default()
@@ -1892,11 +2026,6 @@ async fn owner_network_policy_rejects_unsupported_environment_authority() -> Res
         .await
         .expect_err("readiness must not accept an unsupported environment policy");
 
-    let expected = if selection.environment_id == LOCAL_ENVIRONMENT_ID {
-        "attachment-owned network policy requires a remote executor"
-    } else {
-        "environment network policy requires managed network enforcement"
-    };
     for error in [preview_error.to_string(), ready_error.to_string()] {
         assert!(
             error.contains(expected),
@@ -1910,6 +2039,11 @@ async fn owner_network_policy_rejects_unsupported_environment_authority() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_attachment_installs_configuration_before_waiting_turn_resumes() -> Result<()> {
     const WAIT_CALL_ID: &str = "wait-for-owner-configuration";
+    const EXEC_CALL_ID: &str = "exec-before-owner-configuration";
+    const STDIN_CALL_ID: &str = "stdin-without-environment";
+    const LOGIN_CALL_ID: &str = "login-disabled-by-owner-configuration";
+    const UNKNOWN_ENV_CALL_ID: &str = "permissions-unknown-environment";
+    const SELECTED_ENV_CALL_ID: &str = "permissions-selected-environment";
 
     let server = start_mock_server().await;
     let mut extensions = ExtensionRegistryBuilder::new();
@@ -1919,6 +2053,12 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
             assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
+            assert!(
+                config
+                    .features
+                    .enable(Feature::RequestPermissionsTool)
+                    .is_ok()
+            );
             config
                 .permissions
                 .set_permission_profile(PermissionProfile::read_only())
@@ -1945,6 +2085,7 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         },
     };
     let owner_config = |id: &str, allow_login_shell: bool| EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell,
         workspace_roots: vec![selection.cwd.clone(), owner_workspace_root.clone()],
         permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::read_only()),
@@ -1953,13 +2094,14 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
         use_legacy_landlock: test.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: vec![root(id)],
     };
     let start_pending_thread = || {
         test.thread_manager.start_thread(StartThreadOptions {
-            environments: Some(vec![pending_selection.clone()]),
+            environments: Some(vec![pending_selection.clone().into_request()]),
             ..StartThreadOptions::new(test.config.clone())
         })
     };
@@ -1969,6 +2111,13 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
     let requested_workspace_roots = waiting.thread.config_snapshot().await.workspace_roots;
     let independent = start_pending_thread().await?;
     let failed = start_pending_thread().await?;
+    let empty = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            environments: Some(Vec::new()),
+            ..StartThreadOptions::new(test.config.clone())
+        })
+        .await?;
 
     submit_thread_settings(
         &waiting.thread,
@@ -1982,6 +2131,47 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         &server,
         vec![
             sse(vec![
+                ev_function_call(EXEC_CALL_ID, "exec_command", r#"{"cmd":"pwd"}"#),
+                ev_function_call(STDIN_CALL_ID, "write_stdin", r#"{"session_id":1}"#),
+                ev_function_call_with_namespace(
+                    UNKNOWN_ENV_CALL_ID,
+                    "permissions",
+                    "request_permissions",
+                    r#"{"environment_id":"missing","permissions":{"network":{"enabled":true}}}"#,
+                ),
+                ev_completed("no-environment-exec"),
+            ]),
+            sse(vec![
+                ev_assistant_message("no-environment-message", "waiting for an environment"),
+                ev_completed("no-environment-done"),
+            ]),
+            sse(vec![
+                ev_response_created("pending-configuration-exec"),
+                ev_function_call(
+                    EXEC_CALL_ID,
+                    "exec_command",
+                    &json!({ "cmd": "pwd" }).to_string(),
+                ),
+                ev_function_call(STDIN_CALL_ID, "write_stdin", r#"{"session_id":1}"#),
+                ev_function_call_with_namespace(
+                    UNKNOWN_ENV_CALL_ID,
+                    "permissions",
+                    "request_permissions",
+                    r#"{"environment_id":"missing","permissions":{"network":{"enabled":true}}}"#,
+                ),
+                ev_function_call_with_namespace(
+                    SELECTED_ENV_CALL_ID,
+                    "permissions",
+                    "request_permissions",
+                    &json!({
+                        "environment_id": selection.environment_id,
+                        "permissions": {"network": {"enabled": true}},
+                    })
+                    .to_string(),
+                ),
+                ev_completed("pending-configuration-exec"),
+            ]),
+            sse(vec![
                 ev_response_created("pending-configuration-wait"),
                 ev_function_call(
                     WAIT_CALL_ID,
@@ -1992,12 +2182,84 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
             ]),
             sse(vec![
                 ev_response_created("pending-configuration-ready"),
-                ev_assistant_message("pending-configuration-message", "done"),
+                ev_function_call(
+                    LOGIN_CALL_ID,
+                    "exec_command",
+                    r#"{"cmd":"pwd","login":true}"#,
+                ),
                 ev_completed("pending-configuration-ready"),
+            ]),
+            sse(vec![
+                ev_assistant_message("pending-configuration-message", "done"),
+                ev_completed("pending-configuration-done"),
+            ]),
+            sse(vec![
+                ev_function_call(EXEC_CALL_ID, "exec_command", r#"{"cmd":"pwd"}"#),
+                ev_function_call(STDIN_CALL_ID, "write_stdin", r#"{"session_id":1}"#),
+                ev_function_call_with_namespace(
+                    UNKNOWN_ENV_CALL_ID,
+                    "permissions",
+                    "request_permissions",
+                    r#"{"environment_id":"missing","permissions":{"network":{"enabled":true}}}"#,
+                ),
+                ev_function_call_with_namespace(
+                    SELECTED_ENV_CALL_ID,
+                    "permissions",
+                    "request_permissions",
+                    &json!({
+                        "environment_id": selection.environment_id,
+                        "permissions": {"network": {"enabled": true}},
+                    })
+                    .to_string(),
+                ),
+                ev_completed("failed-environment-exec"),
+            ]),
+            sse(vec![
+                ev_assistant_message("failed-environment-message", "waiting for an environment"),
+                ev_completed("failed-environment-done"),
+            ]),
+            sse(vec![
+                ev_assistant_message("recovered-environment-message", "ready"),
+                ev_completed("recovered-environment-done"),
             ]),
         ],
     )
     .await;
+    empty
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run a command without an attached environment".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&empty.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let empty_requests = response_mock.requests();
+    let first_tool_names = tool_names(&empty_requests[0].body_json());
+    for tool in ["exec_command", "write_stdin", "apply_patch", "view_image"] {
+        assert!(
+            first_tool_names.contains(&tool.to_string()),
+            "missing tool: {tool}"
+        );
+    }
+    assert!(
+        empty_requests[0]
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| text
+                .contains("- permissions: Request additional filesystem or network permissions."))
+    );
+    for call_id in [EXEC_CALL_ID, STDIN_CALL_ID] {
+        let (output, _) = empty_requests[1]
+            .function_call_output_content_and_success(call_id)
+            .context("tool output should be model visible without an environment")?;
+        assert_eq!(
+            output.as_deref(),
+            Some("No execution environment is selected for this turn.")
+        );
+    }
     waiting
         .thread
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
@@ -2005,10 +2267,23 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
             text_elements: Vec::new(),
         }]))
         .await?;
-    wait_for_response_request_count(&response_mock, /*expected_count*/ 1).await;
-    let first_tool_names = tool_names(&response_mock.requests()[0].body_json());
+    wait_for_response_request_count(&response_mock, /*expected_count*/ 4).await;
+    let unavailable = format!(
+        "Selected environment `{}` is unavailable.",
+        pending_selection.environment_id
+    );
+    let pending_requests = response_mock.requests();
+    assert_eq!(
+        tool_names(&pending_requests[2].body_json()),
+        first_tool_names
+    );
     assert!(first_tool_names.contains(&"wait_for_environment".to_string()));
-    assert!(!first_tool_names.contains(&"exec_command".to_string()));
+    for call_id in [EXEC_CALL_ID, STDIN_CALL_ID, SELECTED_ENV_CALL_ID] {
+        let (output, _) = pending_requests[3]
+            .function_call_output_content_and_success(call_id)
+            .context("premature tool output should be model visible")?;
+        assert_eq!(output.as_deref(), Some(unavailable.as_str()));
+    }
 
     independent
         .thread
@@ -2027,7 +2302,7 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         (&failed.thread, false),
     ] {
         let snapshot = thread.config_snapshot().await;
-        assert_eq!(snapshot.is_primary_environment_configured(), configured);
+        assert_eq!(snapshot.are_environments_configured(), configured);
     }
     assert_eq!(
         failed.thread.environment_selections().await,
@@ -2047,7 +2322,7 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
     for thread in [&waiting.thread, &independent.thread, &failed.thread] {
         let error = thread
             .preview_thread_settings_overrides(CodexThreadSettingsOverrides {
-                environments: Some(downgraded_environments.clone()),
+                environments: Some(downgraded_environments.clone().into_requests()),
                 ..Default::default()
             })
             .await
@@ -2062,7 +2337,7 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(downgraded_environments),
+                environments: Some(downgraded_environments.into_requests()),
                 ..Default::default()
             }),
         )
@@ -2086,7 +2361,11 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         .thread
         .environment_ready(&pending_selection, waiting_config)
         .await?;
-    wait_for_response_request_count(&response_mock, /*expected_count*/ 2).await;
+    wait_for_response_request_count(&response_mock, /*expected_count*/ 6).await;
+    wait_for_event(&waiting.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
     assert_eq!(
         waiting.thread.environment_selections().await,
         vec![ready_selection]
@@ -2096,9 +2375,8 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         requested_workspace_roots
     );
 
-    let ready_request = response_mock
-        .last_request()
-        .context("waiting turn should resume")?;
+    let ready_requests = response_mock.requests();
+    let ready_request = &ready_requests[4];
     let (wait_output, wait_succeeded) = ready_request
         .function_call_output_content_and_success(WAIT_CALL_ID)
         .context("wait_for_environment output should be model visible")?;
@@ -2108,16 +2386,13 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         json!({ "environment_id": selection.environment_id, "status": "ready" })
     );
     let body = ready_request.body_json();
-    let exec_command = body["tools"]
-        .as_array()
-        .context("tools should be an array")?
-        .iter()
-        .find(|tool| tool["name"] == "exec_command")
-        .context("exec_command should become available")?;
-    assert!(
-        exec_command["parameters"]["properties"]
-            .get("login")
-            .is_none()
+    assert_eq!(tool_names(&body), first_tool_names);
+    let (login_output, _) = ready_requests[5]
+        .function_call_output_content_and_success(LOGIN_CALL_ID)
+        .context("login policy error should be model visible")?;
+    assert_eq!(
+        login_output.as_deref(),
+        Some("login shell is disabled by config; omit `login` or set it to false.")
     );
     assert_eq!(
         ready_request
@@ -2134,6 +2409,42 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
         "waiting turn should observe owner-resolved workspace roots"
     );
 
+    failed
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "run a command after environment startup failed".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&failed.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let failed_requests = response_mock.requests();
+    assert_eq!(
+        tool_names(&failed_requests[6].body_json()),
+        first_tool_names
+    );
+    for call_id in [EXEC_CALL_ID, STDIN_CALL_ID, SELECTED_ENV_CALL_ID] {
+        let (output, _) = failed_requests[7]
+            .function_call_output_content_and_success(call_id)
+            .context("tool output should be model visible after startup failed")?;
+        assert_eq!(output.as_deref(), Some(unavailable.as_str()));
+    }
+    for request in [
+        &empty_requests[1],
+        &pending_requests[3],
+        &failed_requests[7],
+    ] {
+        let (output, _) = request
+            .function_call_output_content_and_success(UNKNOWN_ENV_CALL_ID)
+            .context("unknown environment error should be model visible")?;
+        assert_eq!(
+            output.as_deref(),
+            Some("unknown turn environment id `missing`")
+        );
+    }
+
     let recovered_selection = TurnEnvironmentSelection {
         config: EnvironmentConfigState::Ready(owner_config(
             "recovered-root",
@@ -2144,9 +2455,9 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
     submit_thread_settings(
         &failed.thread,
         ThreadSettingsOverrides {
-            environments: Some(TurnEnvironmentSelections::new(
+            environments: Some(TurnEnvironmentRequests::new(
                 test.config.cwd.clone(),
-                vec![recovered_selection.clone()],
+                vec![recovered_selection.clone().into_request()],
             )),
             ..Default::default()
         },
@@ -2155,6 +2466,52 @@ async fn pending_attachment_installs_configuration_before_waiting_turn_resumes()
     assert_eq!(
         failed.thread.environment_selections().await,
         vec![recovered_selection]
+    );
+
+    failed
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "continue after environment recovery".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&failed.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let exec_command_parameters = response_mock
+        .requests()
+        .iter()
+        .enumerate()
+        .map(|(index, request)| {
+            let body = request.body_json();
+            let exec_command = body["tools"]
+                .as_array()
+                .context("tools should be an array")?
+                .iter()
+                .find(|tool| tool["name"] == "exec_command")
+                .context("exec_command should stay available")?;
+            let mut parameters = exec_command["parameters"].clone();
+            let login = parameters["properties"]
+                .get("login")
+                .context("login should be advertised regardless of environment state or policy")?;
+            let description = login["description"].as_str().context("login description")?;
+            let ready = matches!(index, 4 | 5 | 8);
+            assert_eq!(
+                description.contains("In PowerShell, false skips profiles."),
+                ready && matches!(test_target_os(), TestTargetOs::Windows),
+            );
+            parameters["properties"].get("shell").context(
+                "shell should be advertised regardless of environment state or shell mode",
+            )?;
+            // Only shell-specific wording may change when the executor becomes ready.
+            parameters["properties"]["login"]["description"] = Value::Null;
+            Ok(parameters)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        exec_command_parameters,
+        vec![exec_command_parameters[0].clone(); exec_command_parameters.len()]
     );
 
     Ok(())
@@ -2194,6 +2551,7 @@ async fn future_pending_environment_can_finish_without_retargeting_the_active_tu
         ..active.clone()
     };
     let owner_config = |selection: &TurnEnvironmentSelection, id: &str| EnvironmentConfig {
+        environment_hooks: Default::default(),
         allow_login_shell: test.config.permissions.allow_login_shell,
         workspace_roots: selection.workspace_roots.clone(),
         permission_profile: PermissionProfileSnapshot::legacy(PermissionProfile::read_only()),
@@ -2202,6 +2560,7 @@ async fn future_pending_environment_can_finish_without_retargeting_the_active_tu
         windows_sandbox_type: test.config.permissions.windows_sandbox_type,
         use_legacy_landlock: test.config.features.use_legacy_landlock(),
         exec_policy: None,
+        plugins: Default::default(),
         mcp_policy: None,
         network_policy: None,
         selected_capability_roots: vec![SelectedCapabilityRoot {
@@ -2215,7 +2574,7 @@ async fn future_pending_environment_can_finish_without_retargeting_the_active_tu
     let thread = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(vec![active.clone()]),
+            environments: Some(vec![active.clone().into_request()]),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?
@@ -2243,16 +2602,26 @@ async fn future_pending_environment_can_finish_without_retargeting_the_active_tu
         }])
     };
     thread.start_or_steer_turn(request("wait")).await?;
-    wait_for_response_request_count(&response_mock, /*expected_count*/ 1).await;
+    // The HTTP request can arrive before its tool call is recorded. Steering
+    // at that point can preempt the response and discard the wait call.
+    wait_for_event(&thread, |event| {
+        matches!(event, EventMsg::RawResponseItem(raw)
+            if matches!(&raw.item, ResponseItem::FunctionCall { call_id, .. }
+                if call_id == "wait-for-active-environment"))
+    })
+    .await;
     assert!(matches!(
         thread
             .start_or_steer_turn(
                 request("use the other environment next turn").with_thread_settings(
                     ThreadSettingsOverrides {
-                        environments: Some(TurnEnvironmentSelections::new(
-                            test.config.cwd.clone(),
-                            vec![future.clone()],
-                        )),
+                        environments: Some(
+                            TurnEnvironmentSelections::new(
+                                test.config.cwd.clone(),
+                                vec![future.clone()],
+                            )
+                            .into_requests()
+                        ),
                         ..Default::default()
                     },
                 )
@@ -2329,7 +2698,7 @@ async fn active_environment_update_wakes_the_old_wait_with_the_new_selection() -
     let thread = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(vec![original.clone()]),
+            environments: Some(vec![original.clone().into_request()]),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?
@@ -2353,7 +2722,7 @@ async fn active_environment_update_wakes_the_old_wait_with_the_new_selection() -
         ],
     )
     .await;
-    let TurnInputSubmission::Started { turn_id } = thread
+    let TurnInputSubmission::Started { turn_id, .. } = thread
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
             text: "use the selected environment".to_string(),
             text_elements: Vec::new(),
@@ -2369,7 +2738,7 @@ async fn active_environment_update_wakes_the_old_wait_with_the_new_selection() -
         .submit(Op::TurnSettings {
             turn_id,
             update: TurnSettingsUpdate {
-                environments: Some(vec![switched.clone()]),
+                environments: Some(vec![switched.clone().into_request()]),
                 ..Default::default()
             },
             reply,
@@ -2416,11 +2785,14 @@ async fn active_environment_update_wakes_the_old_wait_with_the_new_selection() -
     Ok(())
 }
 
-#[test_case(true; "uses refreshed executor root")]
-#[test_case(false; "preserves persisted root when executor reports none")]
+#[test_case(true, false; "uses refreshed executor root")]
+#[test_case(false, false; "preserves persisted root when executor reports none")]
+#[test_case(true, true; "uses refreshed owner root")]
+#[test_case(false, true; "preserves persisted root when owner reports none")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wait(
-    executor_reports_refreshed_root: bool,
+    reports_refreshed_root: bool,
+    owner_provided: bool,
 ) -> Result<()> {
     const WAIT_CALL_ID: &str = "wait-ready-before-selection";
 
@@ -2450,7 +2822,7 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
         .await;
 
     let runtime_paths = ExecServerRuntimeOptions::new(
-        std::env::current_exe()?,
+        core_test_support::exec_server_helper_exe()?,
         /*codex_linux_sandbox_exe*/ None,
     )?;
     let remote_config = RemoteEnvironmentConfig::new(
@@ -2532,11 +2904,17 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
             path: PathUri::parse("file:///stale-ready-first-root")?,
         },
     };
-    let expected_root = if executor_reports_refreshed_root {
+    let expected_root = if reports_refreshed_root {
         refreshed_root.clone()
     } else {
         stale_root.clone()
     };
+    let mut executor_root = refreshed_root.clone();
+    if owner_provided {
+        // Owner configuration must not inherit the executor's shared root location.
+        let CapabilityRootLocation::Environment { path, .. } = &mut executor_root.location;
+        *path = PathUri::parse("file:///shared-root-not-selected-by-owner")?;
+    }
     let provider = Arc::new(OfflineThenReadyNoiseConnectProvider {
         websocket_url: format!("{rendezvous_url}/relay?role=harness"),
         executor_public_key,
@@ -2548,8 +2926,8 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
         .report_environment_provisioning_status(
             REMOTE_ENVIRONMENT_ID.to_string(),
             Ok(EnvironmentReadyInfo {
-                selected_capability_roots: if executor_reports_refreshed_root {
-                    vec![refreshed_root.clone()]
+                selected_capability_roots: if reports_refreshed_root || owner_provided {
+                    vec![executor_root]
                 } else {
                     Vec::new()
                 },
@@ -2587,18 +2965,28 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
         anyhow::Ok(())
     });
 
-    let selection = TurnEnvironmentSelection {
-        environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
-        cwd: PathUri::from_abs_path(&test.config.cwd),
-        workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
-        config: EnvironmentConfigState::FromThread,
-    };
+    let mut selection = TurnEnvironmentSelection::new(
+        TurnEnvironmentRequest {
+            environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
+            cwd: PathUri::from_abs_path(&test.config.cwd),
+            workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
+            config: EnvironmentConfigState::FromThread,
+        },
+        std::slice::from_ref(&stale_root),
+    );
+    if owner_provided {
+        let mut config = environment_config_for_selection(&test.config, &selection);
+        if reports_refreshed_root {
+            config.selected_capability_roots = vec![refreshed_root];
+        }
+        selection.config = EnvironmentConfigState::Ready(config);
+    }
     let mut thread_extension_init = ExtensionDataInit::new();
     thread_extension_init.insert(vec![stale_root]);
     let resumed = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            environments: Some(vec![selection.clone()]),
+            environments: Some(vec![selection.clone().into_request()]),
             thread_extension_init,
             ..StartThreadOptions::new(test.config.clone())
         })
@@ -2635,6 +3023,7 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
     // The first request may legally see either Starting or Ready; the wait makes step two ready.
     let first_tools = tool_names(&requests[0].body_json());
     assert!(first_tools.contains(&"wait_for_environment".to_string()));
+    assert!(first_tools.contains(&"exec_command".to_string()));
     let first_user_context = requests[0].message_input_texts("user");
     let first_environment_context = first_user_context
         .iter()
@@ -2643,13 +3032,12 @@ async fn ready_before_selection_resolves_resumed_thread_capability_root_after_wa
     let first_has_ready_root = first_user_context
         .iter()
         .any(|text| text.contains("<ready_capability_roots>ready-first-root"));
-    if first_tools.contains(&"exec_command".to_string()) {
-        assert!(!first_environment_context.contains("<status>starting</status>"));
+    // Tool availability no longer distinguishes Starting from Ready.
+    if first_environment_context.contains("<status>starting</status>") {
+        assert!(!first_has_ready_root);
+    } else {
         assert!(first_environment_context.contains("<shell>"));
         assert!(first_has_ready_root);
-    } else {
-        assert!(first_environment_context.contains("<status>starting</status>"));
-        assert!(!first_has_ready_root);
     }
 
     let (_, wait_succeeded) = requests[1]
@@ -2692,27 +3080,42 @@ async fn deferred_executor_stays_pending_after_materialization() -> Result<()> {
     let wait_call_id = "wait-for-startup";
     let response_mock = mount_sse_sequence(
         &server,
-        vec![sse(vec![
-            ev_response_created("resp-1"),
-            ev_function_call(
-                wait_call_id,
-                "wait_for_environment",
-                &json!({
-                    "environment_id": REMOTE_ENVIRONMENT_ID,
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-1"),
-        ])],
+        vec![
+            sse(vec![
+                ev_response_created("lookup"),
+                ev_function_call(
+                    "status",
+                    "environment_info",
+                    &json!({ "environment_id": REMOTE_ENVIRONMENT_ID }).to_string(),
+                ),
+                ev_completed("lookup"),
+            ]),
+            sse(vec![
+                ev_response_created("resp-1"),
+                ev_function_call(
+                    wait_call_id,
+                    "wait_for_environment",
+                    &json!({
+                        "environment_id": REMOTE_ENVIRONMENT_ID,
+                    })
+                    .to_string(),
+                ),
+                ev_completed("resp-1"),
+            ]),
+        ],
     )
     .await;
     let mut builder = test_codex_with_wait_for_environment().with_config(|config| {
-        assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
+        config.features.enable(Feature::DeferredExecutor).unwrap();
+        config
+            .features
+            .enable(Feature::DeferEnvironmentContext)
+            .unwrap();
     });
     let test = expect_startup(builder.build(&server)).await;
     let environment_manager = test.thread_manager.environment_manager();
     let provider = Arc::new(FailingNoiseConnectProvider::default());
-    environment_manager.materialize_pending_noise_environment(
+    let environment = environment_manager.materialize_pending_noise_environment(
         REMOTE_ENVIRONMENT_ID.to_string(),
         provider.clone(),
     )?;
@@ -2724,9 +3127,9 @@ async fn deferred_executor_stays_pending_after_materialization() -> Result<()> {
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![TurnEnvironmentSelection {
+                    vec![TurnEnvironmentRequest {
                         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                         cwd: PathUri::from_abs_path(&test.config.cwd),
                         workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
@@ -2737,15 +3140,30 @@ async fn deferred_executor_stays_pending_after_materialization() -> Result<()> {
             }),
         )
         .await?;
-    wait_for_response_request_count(&response_mock, /*expected_count*/ 1).await;
-    assert_eq!(provider.calls.load(Ordering::Relaxed), 0);
+    wait_for_response_request_count(&response_mock, /*expected_count*/ 2).await;
+    provider.called.notified().await;
+    assert_eq!(
+        environment.status().await,
+        EnvironmentObservedStatus::Pending
+    );
 
     let requests = response_mock.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
+    let (output, success) = requests[1]
+        .function_call_output_content_and_success("status")
+        .context("info must be callable before the executor connects")?;
+    assert_ne!(success, Some(false));
+    assert_eq!(
+        serde_json::from_str::<Value>(&output.context("expected status JSON")?)?,
+        json!({
+            "id": REMOTE_ENVIRONMENT_ID,
+            "cwd": PathUri::from_abs_path(&test.config.cwd).inferred_native_path_string(),
+            "status": "starting",
+        })
+    );
     let starting_request_body = requests[0].body_json();
     let starting_tools = tool_names(&starting_request_body);
     assert!(starting_tools.contains(&"wait_for_environment".to_string()));
-    assert!(!starting_tools.contains(&"exec_command".to_string()));
     let wait_tool = starting_request_body["tools"]
         .as_array()
         .and_then(|tools| {
@@ -2760,7 +3178,7 @@ async fn deferred_executor_stays_pending_after_materialization() -> Result<()> {
     );
     assert_eq!(
         wait_tool["parameters"]["properties"]["environment_id"]["description"].as_str(),
-        Some(WAIT_FOR_ENVIRONMENT_TEST_ENVIRONMENT_ID_DESCRIPTION)
+        Some("The ID of an environment whose status is `starting`.")
     );
 
     test.codex.submit(Op::Interrupt).await?;
@@ -2772,24 +3190,31 @@ async fn deferred_executor_stays_pending_after_materialization() -> Result<()> {
     Ok(())
 }
 
-#[test_case(false, "multi_agent_v1"; "v1")]
-#[test_case(true, "collaboration"; "v2")]
+#[test_case(false, "multi_agent_v1", None; "v1")]
+#[test_case(true, "collaboration", None; "v2")]
+#[test_case(true, "collaboration", Some(&[REMOTE_ENVIRONMENT_ID]); "remote_only")]
+#[test_case(true, "collaboration", Some(&[]); "no_environments")]
+#[test_case(true, "collaboration", Some(&[LOCAL_ENVIRONMENT_ID, REMOTE_ENVIRONMENT_ID]); "both")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
     multi_agent_v2: bool,
     namespace: &str,
+    environment_ids: Option<&[&str]>,
 ) -> Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = start_mock_server().await;
     let wait_call_id = "wait-for-spawn-environment";
     let spawn_call_id = "spawn-in-ready-environment";
     let message = "inspect the ready step environment";
-    let spawn_arguments = if multi_agent_v2 {
+    let mut spawn_arguments = if multi_agent_v2 {
         json!({ "message": message, "task_name": "worker" })
     } else {
         json!({ "message": message })
+    };
+    let expose_environment_ids = environment_ids.is_some();
+    if let Some(ids) = environment_ids {
+        spawn_arguments["environment_ids"] = json!(ids);
     }
-    .to_string();
     let response_mock = mount_sse_sequence(
         &server,
         vec![
@@ -2808,7 +3233,7 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
                     spawn_call_id,
                     namespace,
                     "spawn_agent",
-                    &spawn_arguments,
+                    &spawn_arguments.to_string(),
                 ),
                 ev_completed("resp-spawn"),
             ]),
@@ -2839,6 +3264,13 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
     let mut builder = test_codex()
         .with_exec_server_url(format!("ws://{}", listener.local_addr()?))
         .with_config(move |config| {
+            config.multi_agent_v2.expose_spawn_agent_environment_ids = expose_environment_ids;
+            if expose_environment_ids {
+                config
+                    .features
+                    .enable(Feature::SubagentThreadEnvironments)
+                    .expect("enable thread environments");
+            }
             config.project_doc_max_bytes = 0;
             config
                 .permissions
@@ -2864,28 +3296,31 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
     let owner_active_profile = ActivePermissionProfile::new("owner-read-only");
     let owner_profile_workspace_root = test.config.cwd.join("owner-profile-root");
     let remote_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
         cwd: PathUri::from_abs_path(&test.config.cwd),
         workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
         config: EnvironmentConfigState::Ready(EnvironmentConfig {
+            environment_hooks: Default::default(),
             allow_login_shell: test.config.permissions.allow_login_shell,
             workspace_roots: vec![PathUri::from_abs_path(&test.config.cwd)],
             permission_profile: PermissionProfileSnapshot::active_with_profile_workspace_roots(
                 PermissionProfile::read_only(),
-                owner_active_profile.clone(),
-                vec![owner_profile_workspace_root.clone().into()],
+                owner_active_profile,
+                vec![owner_profile_workspace_root.into()],
             ),
             shell_environment_policy: Default::default(),
             windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
             windows_sandbox_type: test.config.permissions.windows_sandbox_type,
             use_legacy_landlock: test.config.features.use_legacy_landlock(),
             exec_policy: None,
+            plugins: Default::default(),
             mcp_policy: None,
             network_policy: None,
             selected_capability_roots: Vec::new(),
         }),
     };
-    let expected_environments = vec![remote_selection, local(test.config.cwd.clone())];
+    let mut expected_environments = vec![remote_selection, local(test.config.cwd.clone())];
     let mut created_threads = test.thread_manager.subscribe_thread_created();
 
     test.codex
@@ -2895,9 +3330,13 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    expected_environments.clone(),
+                    expected_environments
+                        .clone()
+                        .into_iter()
+                        .map(TurnEnvironmentSelection::into_request)
+                        .collect(),
                 )),
                 ..Default::default()
             }),
@@ -2915,28 +3354,62 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
         .await
         .context("timed out waiting for the subagent thread")??;
     let child_thread = test.thread_manager.get_thread(child_thread_id).await?;
+    if multi_agent_v2 {
+        let spawn = response_mock.requests()[1]
+            .tool_by_name(namespace, "spawn_agent")
+            .expect("spawn tool");
+        assert_eq!(
+            spawn["parameters"]["properties"]
+                .get("environment_ids")
+                .is_some(),
+            expose_environment_ids
+        );
+    }
+    if let Some(ids) = environment_ids
+        && !ids.contains(&LOCAL_ENVIRONMENT_ID)
+    {
+        let error = child_thread
+            .update_thread_settings(ThreadSettingsOverrides {
+                environments: Some(TurnEnvironmentRequests::new(
+                    test.config.cwd.clone(),
+                    vec![local(test.config.cwd.clone()).into_request()],
+                )),
+                ..Default::default()
+            })
+            .await
+            .expect_err("child cannot reattach the excluded local executor");
+        assert!(
+            error.to_string().contains("environments granted at spawn"),
+            "{error}"
+        );
+        expected_environments.retain(|selection| ids.contains(&selection.environment_id.as_str()));
+    }
+    expected_environments.sort_by(|a, b| a.environment_id.cmp(&b.environment_id));
     assert_eq!(
         child_thread.environment_selections().await,
         expected_environments
     );
     let child_snapshot = child_thread.config_snapshot().await;
-    let child_settings = child_thread.thread_settings_snapshot().await;
-    assert_ne!(
-        child_settings.permission_profile,
-        child_snapshot.permission_profile
-    );
-    assert_eq!(
-        (
+    if environment_ids == Some(&[REMOTE_ENVIRONMENT_ID][..]) {
+        assert_eq!(
             child_snapshot.permission_profile,
-            child_snapshot.active_permission_profile,
-            child_snapshot.profile_workspace_roots,
-        ),
-        (
-            PermissionProfile::read_only(),
-            Some(owner_active_profile),
-            vec![owner_profile_workspace_root.into()],
-        )
-    );
+            PermissionProfile::read_only()
+        );
+    } else {
+        let parent_snapshot = test.codex.config_snapshot().await;
+        assert_eq!(
+            (
+                child_snapshot.permission_profile,
+                child_snapshot.active_permission_profile,
+                child_snapshot.profile_workspace_roots,
+            ),
+            (
+                parent_snapshot.permission_profile,
+                parent_snapshot.active_permission_profile,
+                parent_snapshot.profile_workspace_roots,
+            )
+        );
+    }
     assert!(
         response_mock.requests()[1]
             .function_call_output_content_and_success(wait_call_id)
@@ -2952,16 +3425,44 @@ async fn deferred_executor_spawn_agent_inherits_ready_step_environments(
     Ok(())
 }
 
+#[test_case("exec_command")]
+#[test_case("mcp_elicitation")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Result<()> {
+async fn deferred_executor_guardian_uses_newly_ready_step_environment(
+    tool: &'static str,
+) -> Result<()> {
     const WAIT_CALL_ID: &str = "wait-for-guardian-environment";
     const EXEC_CALL_ID: &str = "guardian-ready-environment-command";
     const DENIAL_RATIONALE: &str = "The remote environment policy denies this action.";
 
+    if tool == "mcp_elicitation" {
+        core_test_support::skip_if_wine_exec!(
+            Ok(()),
+            "the MCP fixture requires a host Python interpreter"
+        );
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let server = start_mock_server().await;
     let completed_response =
         |id: &str, item| sse(vec![ev_response_created(id), item, ev_completed(id)]);
+    if tool == "mcp_elicitation" {
+        // Probe flags are observational, so the async scorer still runs. Keep its
+        // responses separate from the parent and synchronous Guardian review.
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(json!({
+                "model": "gpt-5.6-luna",
+                "tool_choice": "none",
+            })))
+            .respond_with(core_test_support::responses::sse_response(
+                completed_response(
+                    "resp-guardian-score",
+                    ev_assistant_message("msg-guardian-score", "high"),
+                ),
+            ))
+            .with_priority(/*p*/ 1)
+            .mount(&server)
+            .await;
+    }
     let responses = mount_sse_sequence(
         &server,
         vec![
@@ -2973,20 +3474,35 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
                     &json!({ "environment_id": REMOTE_ENVIRONMENT_ID }).to_string(),
                 ),
             ),
-            completed_response(
-                "resp-guardian-command",
-                ev_function_call(
-                    EXEC_CALL_ID,
-                    "exec_command",
-                    &json!({
-                        "cmd": "printf guardian-should-not-run",
-                        "environment_id": REMOTE_ENVIRONMENT_ID,
-                        "sandbox_permissions": SandboxPermissions::RequireEscalated,
-                        "justification": "Review the newly ready remote environment.",
-                    })
-                    .to_string(),
-                ),
-            ),
+            if tool == "mcp_elicitation" {
+                let mut call =
+                    ev_function_call_with_namespace(EXEC_CALL_ID, "mcp__cua_repl", "js", "{}");
+                call["item"]["id"] = json!("cua-item");
+                sse(vec![
+                    ev_response_created("resp-guardian-command"),
+                    json!({
+                        "type": "response.metadata", "response_id": "resp-guardian-command",
+                        "metadata": {"guardian": {"item_id": "cua-item", "requires_review": false}}
+                    }),
+                    call,
+                    ev_completed("resp-guardian-command"),
+                ])
+            } else {
+                completed_response(
+                    "resp-guardian-command",
+                    ev_function_call(
+                        EXEC_CALL_ID,
+                        "exec_command",
+                        &json!({
+                            "cmd": "printf guardian-should-not-run",
+                            "environment_id": REMOTE_ENVIRONMENT_ID,
+                            "sandbox_permissions": SandboxPermissions::RequireEscalated,
+                            "justification": "Review the newly ready remote environment.",
+                        })
+                        .to_string(),
+                    ),
+                )
+            },
             completed_response(
                 "resp-guardian-review",
                 ev_assistant_message(
@@ -3003,12 +3519,34 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
     .await;
     let mut builder = test_codex()
         .with_exec_server_url(format!("ws://{}", listener.local_addr()?))
-        .with_config(|config| {
+        .with_config(move |config| {
             config.project_doc_max_bytes = 0;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::AutoReview;
             assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
+            if tool == "mcp_elicitation" {
+                config
+                    .features
+                    .enable(Feature::GuardianV2)
+                    .expect("enable Guardian v2");
+                config.mcp_servers.set(serde_json::from_value(json!({
+                    "cua_repl": {
+                        "command": if cfg!(windows) { "python" } else { "python3" },
+                        "args": ["-u", "-c", super::guardian_mcp_elicitation::ELICITATION_SERVER,
+                            "[{}]", "forward"],
+                        "default_tools_approval_mode": "approve",
+                    }
+                })).expect("MCP server config")).expect("set MCP fixture");
+            }
         });
+    if tool == "mcp_elicitation" {
+        builder = builder.with_model_info_override("gpt-5.5", |model| {
+            model.guardian = Some(GuardianModelPolicy {
+                computer_use: Some(GuardianReviewMode::Adaptive),
+                ..Default::default()
+            });
+        });
+    }
     let (attach_tx, attach_rx) = tokio::sync::oneshot::channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let exec_server = tokio::spawn(serve_environment_with_agents_md(
@@ -3018,6 +3556,9 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
         shutdown_rx,
     ));
     let test = expect_startup(builder.build_with_remote_and_local_env(&server)).await;
+    if tool == "mcp_elicitation" {
+        core_test_support::wait_for_mcp_server(&test.codex, "cua_repl").await?;
+    }
     let remote_cwd = test.cwd.path().join("guardian-remote").abs();
     let local_cwd = test.cwd.path().abs();
     fs::create_dir_all(remote_cwd.as_path())?;
@@ -3025,6 +3566,7 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
     let remote_denied_path = remote_cwd.join("private");
     let local_denied_path = local_cwd.canonicalize()?.join("private");
     let remote_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
         cwd: PathUri::from_abs_path(&remote_cwd),
         workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],
@@ -3057,9 +3599,12 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
-                    vec![remote_selection, local(local_cwd.clone())],
+                    vec![
+                        remote_selection.into_request(),
+                        local_request(local_cwd.clone()),
+                    ],
                 )),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
@@ -3069,10 +3614,18 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
         .await?;
     wait_for_response_request_count(&responses, /*expected_count*/ 1).await;
     attach_tx.send(()).expect("attach remote environment");
+    let mut was_denied = false;
     wait_for_event(&test.codex, |event| {
+        if let EventMsg::GuardianAssessment(assessment) = event
+            && assessment.status == GuardianAssessmentStatus::Denied
+            && assessment.target_item_id.as_deref() == Some(EXEC_CALL_ID)
+        {
+            was_denied = true;
+        }
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    assert!(was_denied, "Guardian should deny the action");
 
     let requests = responses.requests();
     assert!(
@@ -3088,10 +3641,16 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
         })
         .context("expected Guardian review request")?;
     let guardian_context = guardian_request.message_input_texts("user").join("\n");
+    // Both actions start after the remote becomes ready, but the MCP server runs locally.
+    let (owner_denied_path, other_denied_path) = if tool == "mcp_elicitation" {
+        (&local_denied_path, &remote_denied_path)
+    } else {
+        (&remote_denied_path, &local_denied_path)
+    };
     for expected in [
-        "<environment id=\"remote\" primary=\"true\">".to_string(),
+        "<environment id=\"remote\" primary=\"false\">".to_string(),
         format!("<cwd>{}</cwd>", remote_cwd.display()),
-        format!("- path `{}`", remote_denied_path.display()),
+        format!("- path `{}`", owner_denied_path.display()),
     ] {
         assert!(
             guardian_context.contains(&expected),
@@ -3099,20 +3658,105 @@ async fn deferred_executor_guardian_uses_newly_ready_step_environment() -> Resul
         );
     }
     assert!(
-        !guardian_context.contains(&format!("- path `{}`", local_denied_path.display())),
-        "Guardian used the stale local environment's denied-read policy: {guardian_context}"
+        !guardian_context.contains(&format!("- path `{}`", other_denied_path.display())),
+        "Guardian used the other environment's denied-read policy: {guardian_context}"
     );
     let rejection = requests
-        .iter()
-        .find_map(|request| request.function_call_output_text(EXEC_CALL_ID))
-        .context("Guardian denial should be returned to the parent model")?;
-    assert!(rejection.contains(DENIAL_RATIONALE));
+        .last()
+        .context("expected parent continuation after review")?
+        .function_call_output(EXEC_CALL_ID);
+    assert!(rejection.to_string().contains(DENIAL_RATIONALE));
 
     shutdown_tx
         .send(())
         .expect("stop remote environment server");
     exec_server.await?;
 
+    Ok(())
+}
+
+async fn stall_agents_md_and_skills(listener: TcpListener, delay: Duration) {
+    let (_shutdown, stop) = tokio::sync::oneshot::channel();
+    serve_instruction_file_requests(
+        accept_initialized_exec_server(listener).await,
+        "project instructions",
+        Some("skill instructions"),
+        /*file*/ None,
+        stop,
+        delay,
+    )
+    .await;
+}
+
+#[test_case(301, "looking for project instructions"; "discovery stalls")]
+#[test_case(151, "AGENTS.md`"; "discovery and read share the deadline")]
+#[tokio::test]
+async fn thread_start_times_out_loading_agents_md(delay_secs: u64, expected: &str) -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = start_mock_server().await;
+    let mut builder = test_codex()
+        .with_exec_server_url(format!("ws://{}", listener.local_addr()?))
+        .with_config(|config| {
+            assert!(config.features.disable(Feature::DeferredExecutor).is_ok());
+        });
+    let executor = stall_agents_md_and_skills(listener, Duration::from_secs(delay_secs));
+    let err = tokio::select! {
+        result = builder.build(&server) => result.err().expect("startup must fail"),
+        _ = executor => panic!("executor stopped during startup"),
+    };
+    let message = err.to_string();
+    assert!(message.contains("Timed out after 300s"), "{message}");
+    assert!(message.contains(expected), "{message}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn turn_times_out_loading_agents_md_when_executor_becomes_ready() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let server = start_mock_server().await;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("wait"),
+            ev_function_call(
+                "wait-1",
+                "wait_for_environment",
+                &json!({ "environment_id": REMOTE_ENVIRONMENT_ID }).to_string(),
+            ),
+            ev_completed("wait"),
+        ]),
+    )
+    .await;
+    let mut builder = test_codex_with_wait_for_environment()
+        .with_exec_server_url(format!("ws://{}", listener.local_addr()?))
+        .with_config(|config| {
+            assert!(config.features.enable(Feature::DeferredExecutor).is_ok());
+        });
+    let test = expect_startup(builder.build(&server)).await;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "inspect the remote project".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_response_request_count(&response, /*expected_count*/ 1).await;
+
+    let executor = stall_agents_md_and_skills(listener, Duration::from_secs(151));
+    // Allow for both 151s advances of the mock clock.
+    let completion = wait_for_event_with_timeout(
+        &test.codex,
+        |event| matches!(event, EventMsg::TurnComplete(_)),
+        Duration::from_secs(330),
+    );
+    let error = tokio::select! {
+        EventMsg::TurnComplete(turn) = completion => turn.error.context("turn must fail")?,
+        _ = executor => panic!("executor stopped during turn"),
+    };
+    assert!(
+        error.message.contains("Timed out after 300s reading"),
+        "{error:?}"
+    );
+    assert_eq!(response.requests().len(), 1);
     Ok(())
 }
 
@@ -3284,11 +3928,21 @@ async fn deferred_executor_compaction_preserves_then_updates_environment_once() 
     })
     .await;
 
-    serve_environment_info(listener).await;
+    let mut websocket = accept_initialized_exec_server(listener).await;
+    send_environment_info(&mut websocket).await;
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let executor = tokio::spawn(serve_instruction_file_requests(
+        websocket,
+        "",
+        /*skill*/ None,
+        /*file*/ None,
+        shutdown_rx,
+        Duration::ZERO,
+    ));
     test.codex
-        .submit(Op::UserInputAnswer {
-            id: request.turn_id,
-            response: RequestUserInputResponse {
+        .answer_question(
+            &request,
+            RequestUserInputResponse {
                 answers: HashMap::from([(
                     "continue".to_string(),
                     RequestUserInputAnswer {
@@ -3296,7 +3950,7 @@ async fn deferred_executor_compaction_preserves_then_updates_environment_once() 
                     },
                 )]),
             },
-        })
+        )
         .await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
@@ -3371,6 +4025,8 @@ async fn deferred_executor_compaction_preserves_then_updates_environment_once() 
         Some(&json!("zsh"))
     );
 
+    shutdown.send(()).expect("stop executor");
+    executor.await?;
     Ok(())
 }
 
@@ -3525,6 +4181,7 @@ async fn exec_command_routes_to_selected_remote_environment() -> Result<()> {
         )
         .await?;
     let remote_selection = TurnEnvironmentSelection {
+        selected_capability_roots: Default::default(),
         environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
         cwd: PathUri::from_abs_path(&remote_cwd),
         workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],
@@ -3665,16 +4322,16 @@ async fn remote_exec_materializes_target_roots_before_sandbox_selection() -> Res
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
-                environments: Some(TurnEnvironmentSelections::new(
+                environments: Some(TurnEnvironmentRequests::new(
                     test.config.cwd.clone(),
                     vec![
-                        TurnEnvironmentSelection {
+                        TurnEnvironmentRequest {
                             environment_id: LOCAL_ENVIRONMENT_ID.to_string(),
                             cwd: PathUri::from_abs_path(&local_cwd.path().abs()),
                             workspace_roots: Vec::new(),
                             config: EnvironmentConfigState::FromThread,
                         },
-                        TurnEnvironmentSelection {
+                        TurnEnvironmentRequest {
                             environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                             cwd: remote_cwd_uri.clone(),
                             workspace_roots: vec![remote_cwd_uri.clone()],
@@ -3843,6 +4500,7 @@ async fn remote_request_permissions_grant_unblocks_later_remote_exec() -> Result
         vec![
             local(local_cwd.path().abs()),
             TurnEnvironmentSelection {
+                selected_capability_roots: Default::default(),
                 environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                 cwd: PathUri::from_abs_path(&remote_cwd),
                 workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],
@@ -3868,7 +4526,7 @@ async fn remote_request_permissions_grant_unblocks_later_remote_exec() -> Result
         request.environment_id.as_deref(),
         Some(REMOTE_ENVIRONMENT_ID)
     );
-    let request_cwd = request.cwd.expect("request cwd");
+    let request_cwd = request.cwd.clone().expect("request cwd");
     let expected_cwd = PathUri::from_abs_path(&remote_cwd);
     assert_eq!(
         request_cwd.as_str(),
@@ -3881,10 +4539,7 @@ async fn remote_request_permissions_grant_unblocks_later_remote_exec() -> Result
     assert_eq!(request.permissions, expected_permissions);
 
     test.codex
-        .submit(Op::RequestPermissionsResponse {
-            id: "permissions-call".to_string(),
-            response: approved_response.clone(),
-        })
+        .answer_permissions(&request, approved_response.clone())
         .await?;
 
     let event = wait_for_event(&test.codex, |event| {
@@ -4000,6 +4655,7 @@ async fn apply_patch_freeform_routes_to_selected_remote_environment() -> Result<
         Some(vec![
             local(local_cwd.path().abs()),
             TurnEnvironmentSelection {
+                selected_capability_roots: Default::default(),
                 environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                 cwd: PathUri::from_abs_path(&remote_cwd),
                 workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],
@@ -4091,6 +4747,7 @@ async fn apply_patch_approvals_are_remembered_per_environment() -> Result<()> {
     let environments = vec![
         local(local_cwd.path().abs()),
         TurnEnvironmentSelection {
+            selected_capability_roots: Default::default(),
             environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
             cwd: PathUri::from_abs_path(&remote_cwd),
             workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],
@@ -4299,6 +4956,7 @@ async fn apply_patch_intercepted_exec_command_routes_to_selected_remote_environm
         Some(vec![
             local(local_cwd.path().abs()),
             TurnEnvironmentSelection {
+                selected_capability_roots: Default::default(),
                 environment_id: REMOTE_ENVIRONMENT_ID.to_string(),
                 cwd: PathUri::from_abs_path(&remote_cwd),
                 workspace_roots: vec![PathUri::from_abs_path(&remote_cwd)],

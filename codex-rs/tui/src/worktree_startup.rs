@@ -73,10 +73,7 @@ impl StartupRecovery {
     fn report(&self) {
         if !self.finished.swap(true, Ordering::Relaxed) {
             restore_terminal_before_fatal_exit();
-            #[allow(clippy::print_stderr)]
-            {
-                eprintln!("{}", self.message());
-            }
+            let _ = writeln!(std::io::stderr().lock(), "{}", self.message());
         }
     }
 }
@@ -95,8 +92,10 @@ impl ManagedTuiWorktree {
 
 async fn latest_thread_cwd(path: Option<PathBuf>, fallback: PathBuf) -> PathBuf {
     let Some(path) = path else { return fallback };
-    tokio::task::spawn_blocking(move || {
-        let reader = codex_rollout::open_rollout_seekable_reader(&path).ok()?;
+    let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
+        let reader =
+            codex_rollout::open_rollout_seekable_reader(&path, || stop.is_closed()).ok()?;
         let mut scanner = codex_rollout::ReverseJsonlScanner::new(reader).ok()?;
         while let Some(outcome) = scanner.scan_next_rollout_line().ok()? {
             if let codex_rollout::ScanOutcome::Parsed(codex_rollout::RolloutLine {
@@ -112,7 +111,9 @@ async fn latest_thread_cwd(path: Option<PathBuf>, fallback: PathBuf) -> PathBuf 
     .await
     .ok()
     .flatten()
-    .unwrap_or(fallback)
+    .unwrap_or(fallback);
+    drop(keep_running);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -125,7 +126,7 @@ pub(super) async fn prepare(
     strict_config: bool,
     target: &AppServerTarget,
     arg0_paths: &Arg0DispatchPaths,
-    source_bundle: CloudConfigBundleLoader,
+    mut source_bundle: CloudConfigBundleLoader,
     embedded_network_policy: &codex_app_server_client::EmbeddedNetworkPolicy,
 ) -> color_eyre::Result<(Config, CloudConfigBundleLoader, ManagedTuiWorktree)> {
     if let Some(id_or_name) = cli.fork_session_id.as_deref() {
@@ -164,13 +165,19 @@ pub(super) async fn prepare(
         )
         .await?;
         let mut lookup = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
             AppServerClient::InProcess(client),
             crate::app_server_session::ThreadParamsMode::Embedded,
         );
         let resolved = async {
-            let target = lookup_session_target_with_app_server(&mut lookup, &source, id_or_name)
-                .await?
-                .ok_or_else(|| color_eyre::eyre::eyre!("Session not found: {id_or_name}"))?;
+            let target = lookup_session_target_with_app_server(
+                crate::resume_picker::SessionPickerAction::Fork,
+                &mut lookup,
+                &source,
+                id_or_name,
+            )
+            .await?
+            .ok_or_else(|| color_eyre::eyre::eyre!("Session not found: {id_or_name}"))?;
             lookup
                 .thread_read(target.thread_id, /*include_turns*/ false)
                 .await
@@ -181,7 +188,7 @@ pub(super) async fn prepare(
         shutdown?;
         cli.fork_session_id = Some(thread.id);
         if cli.cwd.is_none() {
-            let cwd = latest_thread_cwd(thread.path, thread.cwd.into_path_buf()).await;
+            let cwd = latest_thread_cwd(thread.path, PathBuf::from(thread.cwd.into_string())).await;
             let cwd = AbsolutePathBuf::from_absolute_path(cwd)?;
             let bootstrap = load_bootstrap_config_or_exit(
                 &source.codex_home,
@@ -192,11 +199,12 @@ pub(super) async fn prepare(
                 CloudConfigBundleLoader::default(),
             )
             .await;
-            let source_bundle = cloud_config_bundle_for_app_server_target(
+            source_bundle = cloud_config_bundle_for_app_server_target(
                 target,
                 &bootstrap,
                 &source.codex_home,
                 embedded_network_policy,
+                source_bundle.config_server_resolution(),
             )
             .await?;
             overrides.cwd = Some(cwd.into_path_buf());
@@ -204,16 +212,11 @@ pub(super) async fn prepare(
                 cli_overrides.clone(),
                 overrides.clone(),
                 loader_overrides.clone(),
-                source_bundle,
+                source_bundle.clone(),
                 strict_config,
             )
             .await;
         }
-    }
-    if !source.features.enabled(codex_features::Feature::Worktrees) {
-        color_eyre::eyre::bail!(
-            "`--worktree` requires the worktrees feature; enable it with `--enable worktrees`"
-        );
     }
     if source.active_project.is_untrusted() {
         color_eyre::eyre::bail!(
@@ -274,6 +277,7 @@ pub(super) async fn prepare(
         &bootstrap,
         &source.codex_home,
         embedded_network_policy,
+        source_bundle.config_server_resolution(),
     )
     .await?;
     managed
