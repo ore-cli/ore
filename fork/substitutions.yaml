@@ -1006,7 +1006,11 @@ categories:
       # Codex.dmg / Codex-latest-x64.dmg download URLs, and the Codex/Logs
       # directory. Rebranding those does not rename anything -- it produces a
       # package name, a URL and a path that match no installation that exists.
-      pattern: '(?<!You are )(?<!OpenAI\.)(?<!X-OpenAI-Internal-)(?<!X-)(?<!/Volumes/)(?:\b|(?<=\\n))Codex\b(?! (?:backend|app(?![a-z-])|App|extension|Extension|[Cc]loud))(?!\.dmg)(?!\.app)(?!-latest)(?!/Logs)'
+      # `(?! Auth\b)`: "Codex Auth" is the OS keyring service strings.toml keeps.
+      # rust-v0.177.0's enterprise login test mocks the keyring by that name;
+      # rebranded to "Ore Auth" it never matched the login crate's lookup, and
+      # enterprise_login_attempt_lifecycle::login hung until nextest killed it.
+      pattern: '(?<!You are )(?<!OpenAI\.)(?<!X-OpenAI-Internal-)(?<!X-)(?<!/Volumes/)(?:\b|(?<=\\n))Codex\b(?! (?:backend|app(?![a-z-])|App|extension|Extension|[Cc]loud))(?!\.dmg)(?!\.app)(?!-latest)(?!/Logs)(?! Auth\b)'
       replace: '${product_name}'
 
     - name: article-before-product-name
