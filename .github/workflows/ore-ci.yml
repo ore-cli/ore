@@ -121,6 +121,13 @@ jobs:
       - name: Install libcap headers for codex-bwrap
         run: |
           set -euo pipefail
+          # The image's packages.microsoft.com source has answered 403 here,
+          # failing `apt-get update` for packages that all come from Ubuntu.
+          for f in /etc/apt/sources.list.d/*; do
+            if grep -q packages.microsoft.com "$f" 2>/dev/null; then
+              echo "dropping apt source $f"; sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libcap-dev
@@ -250,6 +257,12 @@ jobs:
       - name: Install test dependencies
         run: |
           set -euo pipefail
+          # As in clippy: nothing here comes from packages.microsoft.com.
+          for f in /etc/apt/sources.list.d/*; do
+            if grep -q packages.microsoft.com "$f" 2>/dev/null; then
+              echo "dropping apt source $f"; sudo rm -f "$f"
+            fi
+          done
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             pkg-config libcap-dev bubblewrap
