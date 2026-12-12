@@ -224,6 +224,14 @@ jobs:
       # and a CI-only build tweak has no business widening the fork's diff.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # Two jobs, not the runner's four. At rust-v0.177.0, with four in flight,
+      # the 16 GB runner was lost on every shard that reached the build, with
+      # and without the swap below; the same build at rust-v0.161.0 passes.
+      # The test binaries that link static v8 are the large consumers: a
+      # local build of this workspace was OOM-killed until it allowed ~8 GB
+      # per job. Two jobs plus swap stays inside that; the timeout above has
+      # room for the slower build.
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -364,8 +372,8 @@ jobs:
               args+=(-E "not ($filter)")
             fi
           fi
-          # Memory headroom once a minute; see "Add swap for the link phase".
-          ( while sleep 60; do
+          # Memory headroom every 30s; see "Add swap for the link phase".
+          ( while sleep 30; do
               free -m | awk '/^Mem:/ {m=$7} /^Swap:/ {s=$3} END {printf "memory: %sM available, %sM swap used\n", m, s}'
             done ) &
           cargo nextest run "${args[@]}" || rc=$?
