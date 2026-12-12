@@ -209,3 +209,10 @@ package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal
 package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal_selects_and_copies_fields_through_an_active_turn)
 # since: rust-v0.177.0
 package(codex-v8-poc) & test(=tests::reads_typed_array_contents_with_the_compiled_binding_size)
+# Present at rust-v0.161.0, where they pass; at rust-v0.177.0 they fail on
+# pristine upstream (codex-core probe 48973105645) as on the candidate.
+package(codex-core) & test(=suite::scenarios::astra_continues_after_input_yields_a_code_mode_cell)
+package(codex-core) & test(=suite::scenarios::astra_reads_code_mode_call_timing)
+package(codex-core) & test(=suite::scenarios::astra_settings_release_check_with_direct_and_code_mode_tools)
+package(codex-core) & test(=suite::scenarios::astra_switches_environments_for_the_rest_of_the_active_turn)
+package(codex-core) & test(suite::scenarios::code_mode_catalog_messages::catalog)
