@@ -1224,9 +1224,31 @@ categories:
       replace: 'BIN_PATH="$BIN_DIR/${bin}"'
 
     - name: installer-entrypoint-paths
+      # `candidate` is the release-pruning loop (rust-v0.164.0). Its alias
+      # check, `readlink "$candidate/codex"` against `bin/codex`, had only the
+      # right-hand side rebranded through `bin/`, so it compared the `codex`
+      # link -- which an ore release does not have; it links `ore` -- with
+      # `bin/ore`. Every candidate failed it and no old release was ever pruned.
       globs: ["scripts/install/install.sh"]
-      pattern: '((?:bin|release_dir|stage_release|CURRENT_LINK|current)/)codex(?![\w./-])'
+      pattern: '((?:bin|release_dir|stage_release|candidate|CURRENT_LINK|current)/)codex(?![\w./-])'
       replace: '\1${bin}'
+
+    - name: installer-prune-guard-counts-ore
+      note: >
+        Pruning deletes old releases only when no process could be using one, and
+        declines outright when a process it cannot inspect is named like the CLI or
+        a bundled helper: `codex* | rg | bwrap)`, in the Linux and the macOS
+        branch. The rebranded comment above it says "Only an unreadable Ore or
+        bundled helper prevents safe pruning", but ore's CLI runs as `ore`, which
+        `codex*` does not match -- so an unreadable running ore did not hold
+        pruning back. The helpers keep their codex-* names and stay matched.
+      files: [scripts/install/install.sh]
+      rust_literals_only: false
+      # `(?<!\| )` keeps it idempotent: in its own output `codex*` follows `| `.
+      pattern: '(?<=\s)(?<!\| )codex\* \| rg \| bwrap\)'
+      replace: '${bin} | codex* | rg | bwrap)'
+      # since: rust-v0.164.0 -- pruning does not exist at older bases.
+      optional: true
 
     - name: installer-ps1-entrypoint-paths
       globs: ["scripts/install/install.ps1"]
