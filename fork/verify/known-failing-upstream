@@ -175,3 +175,34 @@ package(codex-v8-poc) & test(=tests::sandbox_feature_matches_linked_v8)
 # pass. ore-upstream-probe reports it passing only because that runner has no
 # usable bwrap and the test returns early with "skipping sandbox test".
 package(codex-exec-server) & test(=shell_snapshot::shell_snapshot_concurrent_replays_keep_independent_readers::blocked_descriptor_path)
+
+# --- rust-v0.177.0 ---------------------------------------------------
+# Each fails on a pristine rust-v0.177.0 under ore-upstream-probe in ore-ci's
+# environment, as on the candidate in both runs of ore-ci 48942334139:
+# codex-core 48973105645, codex-exec-server-cli 48973108132,
+# codex-plugin-archive-verification 48973110505, codex-tui 48973112870,
+# codex-v8-poc 48973115155.
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::astra_refreshes_plugin_tools_and_skills_in_an_existing_thread::simplified_selection_hints_off)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::astra_refreshes_plugin_tools_and_skills_in_an_existing_thread::simplified_selection_hints_on)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::code_mode_catalog_messages::ranked_search_composed_schema)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::config_tools::live_settings_from_code_mode)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::environment_info_tool_defers_facts_until_lookup)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::frozen_cloud_skills::frozen_cloud_skills_with_named_executor_request_history)
+# since: rust-v0.177.0
+package(codex-core) & test(=suite::scenarios::guardian_reconsideration::guardian_denial_reconsideration)
+# since: rust-v0.177.0
+package(codex-exec-server-cli) & test(=standalone_initializes_reports_version_and_runs_helpers)
+# since: rust-v0.177.0
+package(codex-plugin-archive-verification) & test(=install_verifies_eval_archives_before_cloud_mutation)
+# since: rust-v0.177.0
+package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal_fits_the_tallest_tab_and_scrolls_only_in_a_short_pane)
+# since: rust-v0.177.0
+package(codex-tui) & test(=chatwidget::tests::status_command_tests::status_modal_selects_and_copies_fields_through_an_active_turn)
+# since: rust-v0.177.0
+package(codex-v8-poc) & test(=tests::reads_typed_array_contents_with_the_compiled_binding_size)
