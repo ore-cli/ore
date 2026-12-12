@@ -202,43 +202,43 @@ jobs:
             target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - runner: macos-latest
             target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
           # Linux ships musl-linked binaries, as upstream does.
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: primary
             artifact_name: x86_64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             bundle: app-server
             artifact_name: x86_64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             bundle: primary
             artifact_name: aarch64-unknown-linux-musl
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy bwrap"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy bwrap"
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             bundle: app-server
             artifact_name: aarch64-unknown-linux-musl-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
     env:
       # Pin the floor rather than inheriting the runner's SDK. macos-latest is
       # mid-migration to macOS 26; without this the minimum macOS an ore user
@@ -407,9 +407,10 @@ jobs:
           dest="dist/${TARGET}"
           mkdir -p "$dest"
           for binary in ${BINARIES}; do
-            # Both bundles build the host; only primary publishes it standalone,
-            # or the two rows collide on one release asset name.
-            if [[ "${BUNDLE}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            # Both bundles build the host and the executor; only primary
+            # publishes them standalone, or the two rows collide on one release
+            # asset name.
+            if [[ "${BUNDLE}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             name="$(asset_name "$binary")-${TARGET}"
@@ -486,25 +487,25 @@ jobs:
             target: aarch64-apple-darwin
             bundle: primary
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - runner: macos-latest
             target: aarch64-apple-darwin
             bundle: app-server
             artifact_name: aarch64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             bundle: primary
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             build_dmg: "true"
           - runner: macos-15-intel
             target: x86_64-apple-darwin
             bundle: app-server
             artifact_name: x86_64-apple-darwin-app-server
-            binaries: "codex-app-server codex-code-mode-host"
+            binaries: "codex-app-server codex-code-mode-host codex-exec-server"
             build_dmg: "false"
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -701,7 +702,7 @@ jobs:
           dest="dist/${TARGET}"
           mkdir -p "$dest"
           for binary in ${BINARIES}; do
-            if [[ "${BUNDLE}" == "app-server" && "$binary" == "codex-code-mode-host" ]]; then
+            if [[ "${BUNDLE}" == "app-server" && ( "$binary" == "codex-code-mode-host" || "$binary" == "codex-exec-server" ) ]]; then
               continue
             fi
             name="$(asset_name "$binary")-${TARGET}"
@@ -783,7 +784,7 @@ jobs:
             target: aarch64-apple-darwin
             arch: arm64
             artifact_name: aarch64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             check_dmg: "true"
           - runner: macos-latest
             target: aarch64-apple-darwin
@@ -795,7 +796,7 @@ jobs:
             target: x86_64-apple-darwin
             arch: x86_64
             artifact_name: x86_64-apple-darwin
-            binaries: "codex codex-code-mode-host codex-responses-api-proxy"
+            binaries: "codex codex-code-mode-host codex-exec-server codex-responses-api-proxy"
             check_dmg: "true"
           - runner: macos-15-intel
             target: x86_64-apple-darwin
@@ -846,6 +847,11 @@ jobs:
             expected="${signing}/${binary}.entitlements.plist"
             actual="$(mktemp)"; norm_a="$(mktemp)"; norm_e="$(mktemp)"
             codesign -d --entitlements :- "$path" >"$actual"
+            # codex-exec-server's plist is an empty dict, and codesign may omit
+            # an empty blob entirely; that is a match, not a missing blob.
+            if [[ ! -s "$actual" ]] && [[ "$(plutil -convert json -o - "$expected")" == "{}" ]]; then
+              cp "$expected" "$actual"
+            fi
             plutil -convert xml1 -o "$norm_a" "$actual"
             plutil -convert xml1 -o "$norm_e" "$expected"
             diff -u "$norm_e" "$norm_a"
