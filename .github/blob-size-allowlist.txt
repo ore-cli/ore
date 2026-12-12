@@ -11,6 +11,11 @@ MODULE.bazel.lock
 codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json
 codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json
 codex-rs/models-manager/models.json
+# ore: upstream's own file, past upstream's limit at rust-v0.177.0 (512,385
+# bytes) and not on upstream's list. Upstream's check only sees it when a PR
+# touches it; a sync PR's diff against main touches every file. Drop this once
+# upstream lists it or shrinks it below 512,000 bytes.
+codex-rs/tui/src/bottom_pane/chat_composer.rs
 codex-rs/tui/tests/fixtures/oss-story.jsonl
 codex-rs/tui_app_server/tests/fixtures/oss-story.jsonl
 codex-rs/tui/src/app.rs
