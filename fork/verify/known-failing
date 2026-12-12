@@ -705,3 +705,17 @@ package(codex-cli) & test(=managed_daemon_and_updater_start_with_busybox_ps)
 # entry for bedrock_onboarding_leaves_a_running_daemon_untouched, which
 # upstream renamed.
 package(codex-cli) & test(=bedrock_onboarding_starts_runtime_thread_with_running_daemon_credentials)
+
+# --- (1) analytics force-off, rust-v0.177.0's app-server additions ------------
+# Seven ore-only failures on the rust-v0.177.0 candidate (both runs of ore-ci
+# 48942334139), all passing on pristine rust-v0.177.0 (probe 48973100706).
+# Cause demonstrated: with only telemetry-analytics-off reverted on the
+# candidate, all seven pass (ore-ci 48977878071).
+# critical_path_analytics.rs awaits the critical-path events on the analytics
+# POST for each turn outcome and analytics setting, which the seam never sends.
+# since: rust-v0.166.0
+package(codex-app-server) & test(suite::v2::critical_path_analytics::critical_path_reaches_turn_event)
+# client_metadata.rs's project-assignment report rides the same analytics POST;
+# without it the test waits until nextest kills it.
+# since: rust-v0.174.0
+package(codex-app-server) & test(=suite::v2::client_metadata::tui_reports_the_current_project_assignment_on_each_turn)
