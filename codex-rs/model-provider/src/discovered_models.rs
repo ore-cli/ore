@@ -878,6 +878,9 @@ pub(crate) struct DiscoveringModelsManager {
     /// The last successful merge. Also the answer for `Offline`, which must not
     /// open a socket.
     merged: RwLock<Option<Vec<ModelInfo>>>,
+    /// The gateway's list `merged` was built from, kept so the merge can be
+    /// rebuilt when only the static half changes; see [`Self::remerge`].
+    discovered: RwLock<Option<Vec<DiscoveredModel>>>,
     /// Slugs in `merged` whose metadata was guessed; see [`guessed_metadata`].
     guessed: RwLock<HashSet<String>>,
     /// Whether the last probe failed. A failure is a cached answer too: without
@@ -910,6 +913,7 @@ impl DiscoveringModelsManager {
             inner,
             discovery,
             merged: RwLock::new(None),
+            discovered: RwLock::new(None),
             guessed: RwLock::new(HashSet::new()),
             probe_failed: RwLock::new(false),
             merged_complete: RwLock::new(true),
@@ -995,8 +999,13 @@ impl DiscoveringModelsManager {
                 );
                 let guessed = guessed_metadata(&static_models, &discovered.models);
                 let merged = merge_catalog(static_models, &discovered.models);
-                self.remember_merged(merged.clone(), guessed, discovered.complete)
-                    .await;
+                self.remember_merged(
+                    merged.clone(),
+                    discovered.models,
+                    guessed,
+                    discovered.complete,
+                )
+                .await;
                 ModelsResponse { models: merged }
             }
             Ok(_) => {
@@ -1026,22 +1035,59 @@ impl DiscoveringModelsManager {
     async fn remember_merged(
         &self,
         merged: Vec<ModelInfo>,
+        discovered: Vec<DiscoveredModel>,
         guessed: HashSet<String>,
         complete: bool,
     ) {
         *self.probe_failed.write().await = false;
         *self.guessed.write().await = guessed;
         *self.merged_complete.write().await = complete;
+        *self.discovered.write().await = Some(discovered);
         *self.merged.write().await = Some(merged);
     }
 
     async fn forget_merged(&self, static_models: Vec<ModelInfo>) -> ModelsResponse {
         *self.merged.write().await = None;
+        *self.discovered.write().await = None;
         self.guessed.write().await.clear();
         *self.probe_failed.write().await = true;
         ModelsResponse {
             models: static_models,
         }
+    }
+
+    /// Rebuilds the merge against the static catalog as it is now, keeping the
+    /// gateway's list. Reads only memory: nothing is sent.
+    ///
+    /// Voiding the merge instead, and leaving the next listing to rebuild it,
+    /// lost it for good: `get_model_info` never lists, and core reports a
+    /// possible auth change at the start of EVERY turn. Each turn then resolved
+    /// a gateway model by guessing from its slug -- a 1M-token model got the
+    /// 272k fallback window, and the session warned that its metadata was
+    /// missing.
+    ///
+    /// A change that means discovery no longer applies -- a sign-in that routes
+    /// to the Codex backend, a gateway sign-out -- still voids it, as before.
+    async fn remerge(&self, http_client_factory: HttpClientFactory) {
+        let discovered = self.discovered.read().await.clone();
+        let Some(discovered) = discovered else {
+            return;
+        };
+        if !self.discovery.applies().await {
+            *self.merged.write().await = None;
+            *self.discovered.write().await = None;
+            self.guessed.write().await.clear();
+            return;
+        }
+        let static_models = self
+            .inner
+            .raw_model_catalog(RefreshStrategy::InMemory, http_client_factory)
+            .await
+            .models;
+        let guessed = guessed_metadata(&static_models, &discovered);
+        let merged = merge_catalog(static_models, &discovered);
+        *self.guessed.write().await = guessed;
+        *self.merged.write().await = Some(merged);
     }
 
     async fn lookup_model_info(&self, model: &str, config: &ModelsManagerConfig) -> CatalogModel {
@@ -1232,16 +1278,16 @@ impl ModelsManager for DiscoveringModelsManager {
     }
 
     /// An auth change can change which catalog the inner manager serves, so the
-    /// merge built on the old one is void, as for a new etag.
+    /// merge is rebuilt on the new one, as for a new etag.
     fn refresh_after_auth_change(
         &self,
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
         Box::pin(async move {
-            *self.merged.write().await = None;
             self.inner
-                .refresh_after_auth_change(http_client_factory)
+                .refresh_after_auth_change(http_client_factory.clone())
                 .await;
+            self.remerge(http_client_factory).await;
         })
     }
 
@@ -1251,12 +1297,12 @@ impl ModelsManager for DiscoveringModelsManager {
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
         Box::pin(async move {
-            // The static catalog underneath is about to change, so the merge
-            // built on the old one is void; the next online listing rebuilds it.
-            *self.merged.write().await = None;
+            // The static catalog underneath may change, so the merge is rebuilt
+            // on the new one.
             self.inner
-                .refresh_if_new_etag(etag, http_client_factory)
+                .refresh_if_new_etag(etag, http_client_factory.clone())
                 .await;
+            self.remerge(http_client_factory).await;
         })
     }
 }

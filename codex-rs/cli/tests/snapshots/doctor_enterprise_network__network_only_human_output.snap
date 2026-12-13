@@ -2,7 +2,7 @@
 source: cli/tests/doctor_enterprise_network.rs
 expression: stdout
 ---
-Ore Doctor v1.177.2
+Ore Doctor v1.177.3
 
 Configuration
   [ok] config       loaded

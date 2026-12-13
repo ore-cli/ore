@@ -2,5 +2,5 @@
 source: tui/tests/suite/sixel_geometry_tests.rs
 expression: "terminal.screen_contents().lines().filter(|line|\nline.contains(\"palette-draft\") ||\nline.contains(\"PNG ·\")).map(str::trim_end).collect::<Vec<_>>().join(\"\\n\")"
 ---
-  >_ Ore (v1.177.2)                                                            │ PNG · 32 × 24
+  >_ Ore (v1.177.3)                                                            │ PNG · 32 × 24
 › palette-draft                                                                │
