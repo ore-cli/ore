@@ -1674,3 +1674,100 @@ async fn a_model_the_gateway_does_not_describe_resolves_as_synthetic() {
         codex_models_manager::ModelOrigin::Synthetic
     );
 }
+
+/// A gateway model whose only metadata is the window the gateway publishes, as
+/// a vLLM deployment behind LiteLLM is.
+fn published(id: &str, window: i64) -> DiscoveredModel {
+    DiscoveredModel {
+        context_window: Some(window),
+        ..discovered(id)
+    }
+}
+
+async fn assert_resolves_published_window(manager: &DiscoveringModelsManager, when: &str) {
+    let info = manager
+        .get_model_info("gateway-only", &ModelsManagerConfig::default())
+        .await;
+    assert_eq!(
+        info.context_window,
+        Some(1_048_576),
+        "{when}: the window the gateway published, not the 272k slug guess"
+    );
+    assert_ne!(
+        info.origin,
+        codex_models_manager::ModelOrigin::Synthetic,
+        "{when}: must not be reported as missing metadata"
+    );
+}
+
+#[tokio::test]
+async fn a_turns_auth_refresh_keeps_the_gateways_metadata() {
+    // Core reports a possible auth change at the start of every turn. Voiding
+    // the merge there left every turn's lookup to guess from the slug, because
+    // `get_model_info` never lists: a 1M-token model ran with a 258k budget
+    // and the session warned that its metadata was missing.
+    let discovery = FakeDiscovery::serving_models(vec![published("gateway-only", 1_048_576)]);
+    let manager = manager_over(vec![static_entry("gpt-5.1", 1)], discovery.clone());
+    manager
+        .raw_model_catalog(RefreshStrategy::OnlineIfUncached, factory())
+        .await;
+    assert_resolves_published_window(&manager, "at session start").await;
+
+    manager.refresh_after_auth_change(factory()).await;
+    assert_resolves_published_window(&manager, "after a turn's auth refresh").await;
+
+    manager
+        .refresh_if_new_etag("etag-2".to_string(), factory())
+        .await;
+    assert_resolves_published_window(&manager, "after a new catalog etag").await;
+
+    assert_eq!(
+        discovery.calls(),
+        1,
+        "rebuilding the merge must not ask the gateway again on every turn"
+    );
+}
+
+/// Discovery whose applicability can be withdrawn, as a sign-in that routes to
+/// the Codex backend withdraws it.
+#[derive(Debug)]
+struct WithdrawableDiscovery {
+    inner: Arc<FakeDiscovery>,
+    applies: std::sync::atomic::AtomicBool,
+}
+
+impl ModelListDiscovery for WithdrawableDiscovery {
+    fn applies(&self) -> DiscoveryFuture<'_, bool> {
+        let applies = self.applies.load(Ordering::SeqCst);
+        Box::pin(async move { applies })
+    }
+
+    fn discover(
+        &self,
+        http_client_factory: HttpClientFactory,
+    ) -> DiscoveryFuture<'_, Result<Discovered, DiscoveryError>> {
+        self.inner.discover(http_client_factory)
+    }
+}
+
+#[tokio::test]
+async fn an_auth_change_that_ends_discovery_still_drops_the_gateways_list() {
+    let discovery = Arc::new(WithdrawableDiscovery {
+        inner: FakeDiscovery::serving_models(vec![published("gateway-only", 1_048_576)]),
+        applies: std::sync::atomic::AtomicBool::new(true),
+    });
+    let manager = manager_over(vec![static_entry("gpt-5.1", 1)], discovery.clone());
+    manager
+        .raw_model_catalog(RefreshStrategy::OnlineIfUncached, factory())
+        .await;
+    assert_resolves_published_window(&manager, "before the auth change").await;
+
+    discovery.applies.store(false, Ordering::SeqCst);
+    manager.refresh_after_auth_change(factory()).await;
+
+    assert_eq!(
+        all_slugs(&manager.get_remote_models().await),
+        vec!["gpt-5.1"],
+        "a gateway list the new credential may not see must not outlive the change"
+    );
+}
