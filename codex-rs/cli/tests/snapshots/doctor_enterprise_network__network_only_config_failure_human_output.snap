@@ -2,7 +2,7 @@
 source: cli/tests/doctor_enterprise_network.rs
 expression: stdout
 ---
-Ore Doctor v1.177.3
+Ore Doctor v1.177.4
 
 Notes
    [XX] config       config could not be loaded - Fix the reported config error, then rerun ore doctor.
